@@ -35,7 +35,7 @@ async def hybrid_retrieve(
     dense_hits = col.search(
         data=[dense],
         anns_field="dense_vector",
-        param={"metric_type": "COSINE", "params": {"ef": 64}},
+        param={"metric_type": "COSINE", "params": {"ef": 256}},
         limit=search_limit,
         output_fields=output_fields,
     )

@@ -65,7 +65,9 @@ def build_context_text(documents: list[dict]) -> str:
         raw_title = doc.get("doc_title", "未知来源")
         title = _resolve_title(raw_title)
         text = doc.get("text", "")
-        parts.append(f"[{i}] 来源：《{title}》\n{text}")
+        score = doc.get("rerank_score")
+        score_str = f"（相关度:{score:.2f}）" if score is not None else ""
+        parts.append(f"[{i}]{score_str} 来源：《{title}》\n{text}")
 
     return "\n\n".join(parts)
 

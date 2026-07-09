@@ -48,7 +48,7 @@ class Settings(BaseSettings):
 
     # RAG 参数
     chunk_size: int = 500
-    chunk_overlap: int = 80
+    chunk_overlap: int = 150
     retriever_top_k: int = 20
     rerank_top_k: int = 5
     max_history_messages: int = 20

@@ -81,6 +81,11 @@ async def _handle_message_stream(data: dict) -> None:
 
         logger.info(f"飞书消息: user={sender_name}({sender_id}), text={text[:100]}")
 
+        # 欢迎/帮助检测 —— 匹配时直接返回能力介绍，跳过 RAG
+        if _is_greeting_or_help(text):
+            await _send_welcome_card(chat_id)
+            return
+
         # 1. 发送初始卡片并启动思考动画
         message_id = await _send_stream_card(chat_id, "小智正在思考")
         anim_task = asyncio.create_task(_animate_dots(chat_id, message_id, "小智正在思考"))
@@ -326,6 +331,53 @@ async def _animate_dots(chat_id: str, message_id: str, base_text: str) -> None:
     except asyncio.CancelledError:
         # 动画被取消，正常退出
         pass
+
+
+# ---- 欢迎引导 ----
+
+_GREETING_PATTERNS = [
+    "你好", "您好", "嗨", "hi", "hello", "hey",
+    "在吗", "在不在", "在么",
+]
+_HELP_PATTERNS = [
+    "能做什么", "能干啥", "有什么功能", "能帮我", "能帮我什么",
+    "会什么", "会干啥", "你会什么", "怎么用", "如何使用",
+    "使用说明", "使用指南", "帮助", "help", "可以查",
+    "能查什么", "能查啥", "可以问", "能问什么",
+]
+
+
+def _is_greeting_or_help(text: str) -> bool:
+    """检测用户消息是否为问候或能力询问。"""
+    text_lower = text.strip().lower()
+    for p in _GREETING_PATTERNS:
+        if p in text_lower:
+            return True
+    for p in _HELP_PATTERNS:
+        if p in text_lower:
+            return True
+    return False
+
+
+async def _send_welcome_card(chat_id: str) -> None:
+    """发送欢迎/能力介绍卡片。"""
+    from app.api.deps import get_deepseek_client
+    from app.rag.generation.generator import generate_welcome_message
+
+    message_id = await _send_stream_card(chat_id, "小智正在思考")
+    anim_task = asyncio.create_task(_animate_dots(chat_id, message_id, "小智正在思考"))
+
+    try:
+        deepseek = get_deepseek_client()
+        welcome_text = await generate_welcome_message(deepseek)
+    finally:
+        anim_task.cancel()
+        try:
+            await anim_task
+        except asyncio.CancelledError:
+            pass
+
+    await _update_stream_card_final(chat_id, message_id, welcome_text, [], "")
 
 
 # ---- Token 管理 ----

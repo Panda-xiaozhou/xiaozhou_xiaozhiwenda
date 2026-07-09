@@ -60,8 +60,9 @@ class SiliconFlowEmbedClient(BaseEmbedClient):
         return results
 
     async def embed_query(self, text: str) -> EmbedResult:
-        # BGE-M3 单条查询与批量 embed 行为一致（查询侧不加 instruction 前缀）
-        results = await self.embed([text])
+        # BGE-M3 查询侧 instruction 前缀，与文档侧（无前缀）对齐，提升检索 recall
+        instruction = "为这个句子生成表示以用于检索相关文章："
+        results = await self.embed([instruction + text])
         return results[0] if results else EmbedResult(dense=[], sparse=None)
 
 
