@@ -1,0 +1,59 @@
+"""应用配置 —— 全部从环境变量读取，缺失即启动报错，禁止兜底。"""
+from pydantic_settings import BaseSettings
+
+
+class Settings(BaseSettings):
+    # DeepSeek LLM
+    deepseek_api_key: str
+    deepseek_base_url: str = "https://api.deepseek.com/v1"
+    deepseek_model: str = "deepseek-chat"
+
+    # 硅基流动 — Embedding & Rerank
+    siliconflow_api_key: str
+    siliconflow_base_url: str = "https://api.siliconflow.cn/v1"
+    embed_model: str = "BAAI/bge-m3"
+    rerank_model: str = "BAAI/bge-reranker-v2-m3"
+
+    # PostgreSQL
+    postgres_dsn: str
+
+    # Redis
+    redis_url: str = "redis://localhost:6379/0"
+
+    # Milvus
+    milvus_host: str = "localhost"
+    milvus_port: int = 19530
+    milvus_collection_name: str = "knowledge_base"
+
+    # 飞书
+    feishu_app_id: str = ""
+    feishu_app_secret: str = ""
+    feishu_encrypt_key: str = ""
+    feishu_verification_token: str = ""
+
+    # ngrok —— 内网穿透公网地址（用于飞书回调）
+    # 启动后可通过 ngrok web 控制台 http://localhost:4040 或 ngrok 日志获取
+    ngrok_auth_token: str = ""
+    public_base_url: str = ""
+
+    # 合规
+    sensitive_words_path: str = "config/sensitive_words.txt"
+
+    # 代理
+    https_proxy: str = ""
+
+    # 日志
+    log_level: str = "INFO"
+    log_file: str = "logs/app.log"
+
+    # RAG 参数
+    chunk_size: int = 500
+    chunk_overlap: int = 80
+    retriever_top_k: int = 20
+    rerank_top_k: int = 5
+    max_history_messages: int = 20
+
+    model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
+
+
+settings = Settings()
