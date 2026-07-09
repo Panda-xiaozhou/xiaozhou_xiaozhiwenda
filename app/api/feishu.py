@@ -4,6 +4,7 @@ import json
 import re
 import time
 import uuid
+from datetime import date, timedelta
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
@@ -49,9 +50,13 @@ async def feishu_webhook(request: Request, background_tasks: BackgroundTasks):
         logger.info(f"飞书 URL 验证: challenge={challenge}")
         return {"challenge": challenge}
 
-    # 签名校验（生产环境强制启用，加密模式下飞书不发送签名头）
+    # 签名校验（仅非加密事件需要；加密模式下飞书不发送签名头）
     if settings.feishu_encrypt_key and "encrypt" not in raw_data:
-        if not verify_feishu_signature(request, body):
+        # 飞书签名：加密事件用 encrypt_key，非加密事件用 verification_token
+        ok = verify_feishu_signature(request, body, use_encrypt_key=True)
+        if not ok:
+            ok = verify_feishu_signature(request, body, use_encrypt_key=False)
+        if not ok:
             logger.warning("飞书回调签名校验失败")
             raise HTTPException(status_code=401, detail="签名校验失败")
 
@@ -60,9 +65,12 @@ async def feishu_webhook(request: Request, background_tasks: BackgroundTasks):
     logger.info(f"飞书事件: type={event_type}")
 
     if event_type == "im.message.receive_v1":
-        # 立即 ack 飞书（5s 超时），后台异步处理
         background_tasks.add_task(_handle_message_stream, data)
         return {"code": 0}
+
+    if event_type in ("card.action.trigger", "card.action.trigger_v1"):
+        background_tasks.add_task(_handle_card_action, data)
+        return {"toast": {"type": "info", "content": "正在生成报表，请稍候..."}}
 
     return {"code": 0}
 
@@ -91,6 +99,12 @@ async def _handle_message_stream(data: dict) -> None:
 
         if not text:
             await _send_text_reply(chat_id, "请发送文字问题，我来帮您解答。")
+            return
+
+        # 菜单关键词 —— 发送订单报表交互卡片
+        _menu_keywords = {"菜单", "订单报表", "报表", "日报", "周报", "月报"}
+        if text.strip() in _menu_keywords:
+            await _send_menu_card(chat_id)
             return
 
         # 数据库查询路由
@@ -245,6 +259,127 @@ async def _handle_message_stream(data: dict) -> None:
                 await db_gen.aclose()
             except Exception:
                 pass
+
+
+# ── 菜单卡片 & 报表查询模板 ───────────────────────────────
+
+def _get_report_question(report_type: str) -> tuple[str, str]:
+    """根据报表类型生成带动态日期的 NL2SQL 问题。返回 (问题文本, 显示标签)。"""
+    today = date.today()
+
+    if report_type == "daily":
+        label = "订单日报"
+        question = (
+            f"今天（{today.isoformat()}）所有订单的详细信息，"
+            "需要关联 orders、shops、customers、products 四张表，"
+            "查询字段：order_id、order_date、shops.shop_name、shops.platform、"
+            "customers.name、products.product_name、quantity、unit_price、total_amount、"
+            "orders.status、orders.channel，"
+            "按 order_date 降序排列"
+        )
+    elif report_type == "weekly":
+        label = "订单周报"
+        monday = today - timedelta(days=today.weekday())
+        sunday = monday + timedelta(days=6)
+        question = (
+            f"查询 {monday.isoformat()} 至 {sunday.isoformat()} 的订单汇总统计，"
+            "从 orders 表 JOIN shops 表，"
+            "按 order_date 和 shops.shop_name 和 shops.platform 分组，"
+            "统计字段：order_date（日期）、shops.shop_name（店铺名）、shops.platform（平台）、"
+            "COUNT(order_id)（订单数）、SUM(total_amount)（销售额总额）、"
+            "ROUND(SUM(total_amount)/COUNT(order_id), 2)（平均客单价），"
+            "排除 status 为 cancelled 和 refunded 的订单"
+        )
+    elif report_type == "monthly":
+        label = "订单月报"
+        month_start = today.replace(day=1)
+        question = (
+            f"查询 {month_start.isoformat()} 至 {today.isoformat()} 的订单汇总统计，"
+            "从 orders 表 JOIN shops 表，"
+            "按 order_date 和 shops.shop_name 和 shops.platform 分组，"
+            "统计字段：order_date（日期）、shops.shop_name（店铺名）、shops.platform（平台）、"
+            "COUNT(order_id)（订单数）、SUM(total_amount)（销售额总额）、"
+            "ROUND(SUM(total_amount)/COUNT(order_id), 2)（平均客单价），"
+            "排除 status 为 cancelled 和 refunded 的订单"
+        )
+    else:
+        return "", ""
+
+    return question, label
+
+
+async def _send_menu_card(chat_id: str) -> None:
+    """发送订单报表菜单卡片（含 3 个回调按钮）。"""
+    token = await _get_tenant_access_token()
+    if not token:
+        await _send_text_reply(chat_id, "抱歉，服务暂时不可用，请稍后重试。")
+        return
+
+    card_content = {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": "订单报表生成"},
+            "template": "blue",
+        },
+        "elements": [
+            {
+                "tag": "markdown",
+                "content": "请选择要生成的报表类型，点击按钮即可自动生成飞书多维表格：",
+            },
+            {"tag": "hr"},
+            {
+                "tag": "action",
+                "actions": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "  订单日报  "},
+                        "type": "primary",
+                        "value": json.dumps({"action": "order_report", "type": "daily"}),
+                    },
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "  订单周报  "},
+                        "type": "primary",
+                        "value": json.dumps({"action": "order_report", "type": "weekly"}),
+                    },
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "  订单月报  "},
+                        "type": "default",
+                        "value": json.dumps({"action": "order_report", "type": "monthly"}),
+                    },
+                ],
+            },
+            {"tag": "hr"},
+            {
+                "tag": "note",
+                "elements": [
+                    {
+                        "tag": "plain_text",
+                        "content": "报表将自动导出为飞书多维表格，包含彩色样式字段",
+                    }
+                ],
+            },
+        ],
+    }
+
+    url = "https://open.feishu.cn/open-apis/im/v1/messages"
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    body = {
+        "receive_id": chat_id,
+        "msg_type": "interactive",
+        "content": json.dumps(card_content),
+    }
+
+    client = await _get_card_client()
+    resp = await client.post(
+        url, params={"receive_id_type": "chat_id"}, headers=headers, json=body
+    )
+    if resp.status_code != 200:
+        logger.error(f"菜单卡片发送失败: {resp.status_code} {resp.text[:500]}")
+        await _send_text_reply(chat_id, "菜单加载失败，请稍后重试。")
+    else:
+        logger.info(f"菜单卡片已发送至 chat_id={chat_id}")
 
 
 async def _handle_nl2sql_bitable(
@@ -422,6 +557,187 @@ async def _send_bitable_result_card(
         ok2 = await _update_card_msg(message_id, text=fallback[:2800], version=1)
         if not ok2:
             await _send_text_reply(chat_id, fallback[:2000])
+
+
+# ── 卡片按钮回调处理 ────────────────────────────────────────
+
+async def _handle_card_action(data: dict) -> None:
+    """处理卡片按钮回调 —— 订单报表生成。"""
+    db_gen = None
+    db_session = None
+
+    try:
+        # 兼容新旧两种回调格式
+        logger.info(f"卡片回调原始数据: {json.dumps(data, ensure_ascii=False)[:800]}")
+
+        event = data.get("event", {})
+        context: dict = {}
+        if event and isinstance(event, dict):
+            # 新版 card.action.trigger: data.event.action.value
+            action = event.get("action", {})
+            context = event.get("context", {}) if isinstance(event.get("context"), dict) else {}
+            chat_id = context.get("open_chat_id", "")
+        else:
+            # 旧版 card.action.trigger_v1: 扁平结构
+            action = data.get("action", {})
+            chat_id = data.get("open_chat_id", "")
+
+        # 防御：飞书部分字段可能是 JSON 字符串而非 dict
+        if isinstance(action, str):
+            action = json.loads(action)
+
+        action_value_str = action.get("value", "{}")
+
+        try:
+            action_value = json.loads(action_value_str) if isinstance(action_value_str, str) else action_value_str
+            # 飞书对 value 可能双重 JSON 编码，解码一次后仍是字符串则需要再解一层
+            if isinstance(action_value, str):
+                action_value = json.loads(action_value)
+        except json.JSONDecodeError:
+            logger.warning(f"无法解析卡片 action value: {action_value_str!r}")
+            return
+
+        action_type = action_value.get("type", "")
+
+        if not chat_id:
+            logger.warning("卡片回调缺少 open_chat_id")
+            return
+
+        # 映射到 NL2SQL 问题
+        question, label = _get_report_question(action_type)
+        if not question:
+            logger.warning(f"未知的报表类型: {action_type}")
+            return
+
+        logger.info(f"卡片回调: 用户请求{label}, chat_id={chat_id}")
+
+        # 1. 发送初始卡片 + 动画
+        message_id = await _send_stream_card(chat_id, f"小智正在查询数据库并生成{label}")
+        if not message_id:
+            await _send_text_reply(chat_id, "抱歉，服务暂时不可用，请稍后重试。")
+            return
+        anim_task = asyncio.create_task(
+            _animate_dots(chat_id, message_id, f"小智正在查询数据库并生成{label}")
+        )
+
+        try:
+            from app.api.deps import get_db, get_deepseek_client, get_siliconflow_client
+
+            db_gen = get_db()
+            db_session = await db_gen.__anext__()
+
+            deepseek = get_deepseek_client()
+            embed_client, _ = get_siliconflow_client()
+
+            from app.rag.nl2sql import nl2sql_query
+
+            result = await nl2sql_query(
+                question=question,
+                embed_client=embed_client,
+                llm_client=deepseek,
+                db_session=db_session,
+            )
+        finally:
+            anim_task.cancel()
+            try:
+                await anim_task
+            except asyncio.CancelledError:
+                pass
+
+        # 2. 查询失败
+        if not result["success"]:
+            error_msg = result.get("error", "未知错误")
+            logger.error(f"NL2SQL 报表查询失败: {error_msg}")
+            await _update_card_msg(
+                message_id,
+                text=f"生成{label}时查询数据库失败：{error_msg[:200]}",
+                version=1,
+            )
+            return
+
+        columns = result.get("columns", [])
+        rows = result.get("rows", [])
+        row_count = result.get("row_count", 0)
+        answer = result.get("answer", "查询完成")
+
+        if not columns or not rows:
+            await _update_card_msg(
+                message_id,
+                text=f"{answer}\n\n查询结果为空，无需生成多维表格。",
+                version=1,
+            )
+            return
+
+        # 3. 生成多维表格（第二阶段动画）
+        await _update_card_msg(message_id, text=f"小智正在生成{label}多维表格", version=1)
+        anim_task2 = asyncio.create_task(
+            _animate_dots(chat_id, message_id, f"小智正在生成{label}多维表格")
+        )
+
+        try:
+            from app.services.bitable_service import create_bitable_from_query
+
+            token = await _get_tenant_access_token()
+            http_client = await _get_card_client()
+
+            bitable_result = await create_bitable_from_query(
+                question=question,
+                columns=columns,
+                rows=rows,
+                row_count=row_count,
+                token=token,
+                client=http_client,
+                max_rows=settings.bitable_max_rows,
+                batch_size=settings.bitable_batch_size,
+                base_name_prefix=settings.bitable_base_name_prefix,
+            )
+        finally:
+            anim_task2.cancel()
+            try:
+                await anim_task2
+            except asyncio.CancelledError:
+                pass
+
+        # 4. 发送结果
+        if bitable_result.success:
+            await _send_bitable_result_card(
+                chat_id=chat_id,
+                message_id=message_id,
+                answer=answer,
+                row_count=row_count,
+                actual_count=bitable_result.row_count,
+                base_url=bitable_result.base_url,
+            )
+        else:
+            # 降级：多维表格创建失败，回退到内联表格
+            logger.warning(f"Bitable 报表创建失败，降级为内联表格: {bitable_result.error}")
+            card_elements = [
+                {
+                    "tag": "markdown",
+                    "content": f"{label}多维表格生成失败，以下为内联表格展示：\n\n" + answer,
+                },
+            ]
+            tbl = _build_table_element(columns, rows, max_rows=30, max_cols=10)
+            if tbl:
+                card_elements.append(tbl)
+            ok = await _update_card_msg(message_id, elements=card_elements, version=1)
+            if not ok:
+                fallback_text = answer + _build_result_table(columns, rows, row_count)
+                fallback_text = fallback_text[:2800]
+                ok2 = await _update_card_msg(message_id, text=fallback_text, version=1)
+                if not ok2:
+                    await _send_text_reply(chat_id, fallback_text[:2000])
+
+    except Exception as e:
+        logger.error(f"卡片回调处理异常: {e}", exc_info=True)
+        await _send_text_reply(chat_id, "生成报表时发生异常，请稍后重试。")
+
+    finally:
+        if db_gen is not None:
+            try:
+                await db_gen.aclose()
+            except Exception:
+                pass
 
 
 async def _handle_nl2sql_stream(

@@ -42,10 +42,21 @@ def decrypt_feishu_body(encrypt_str: str) -> dict:
     return json.loads(plaintext)
 
 
-def verify_feishu_signature(request: Request, body: bytes) -> bool:
-    """校验飞书事件订阅签名。"""
-    if not settings.feishu_verification_token:
-        logger.warning("feishu_verification_token 未配置，跳过签名校验")
+def verify_feishu_signature(request: Request, body: bytes, *, use_encrypt_key: bool = True) -> bool:
+    """校验飞书事件订阅签名。
+
+    飞书签名规则：
+    - 加密事件（body 含 encrypt）→ 用 encrypt_key 签名 → 但加密事件不发送签名头
+    - 非加密事件 → 用 verification_token 签名
+    """
+    body_str = body.decode("utf-8", errors="replace")
+
+    if use_encrypt_key and settings.feishu_encrypt_key:
+        signing_key = settings.feishu_encrypt_key
+    elif settings.feishu_verification_token:
+        signing_key = settings.feishu_verification_token
+    else:
+        logger.warning("飞书签名密钥未配置，跳过签名校验")
         return True
 
     timestamp = request.headers.get("X-Lark-Request-Timestamp", "")
@@ -53,12 +64,17 @@ def verify_feishu_signature(request: Request, body: bytes) -> bool:
     signature = request.headers.get("X-Lark-Signature", "")
 
     if not all([timestamp, nonce, signature]):
+        logger.warning(f"飞书签名头缺失: ts={bool(timestamp)} nonce={bool(nonce)} sig={bool(signature)}")
         return False
 
-    raw = f"{timestamp}{nonce}{settings.feishu_encrypt_key}{body.decode('utf-8', errors='replace')}"
+    raw = f"{timestamp}{nonce}{signing_key}{body_str}"
     expected = hashlib.sha256(raw.encode()).hexdigest()
 
-    return signature == expected
+    if signature != expected:
+        logger.debug(f"飞书签名不匹配: expected={expected[:8]}..., got={signature[:8]}..., key_type={'encrypt' if use_encrypt_key else 'verify'}")
+        return False
+
+    return True
 
 
 def verify_feishu_token(body: dict) -> bool:
