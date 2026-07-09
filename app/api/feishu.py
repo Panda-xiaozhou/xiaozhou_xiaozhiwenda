@@ -93,14 +93,14 @@ async def _handle_message_stream(data: dict) -> None:
             await _send_text_reply(chat_id, "请发送文字问题，我来帮您解答。")
             return
 
-        # 数据库查询路由（前缀: "查询数据库"）
-        DB_QUERY_PREFIX = "查询数据库"
+        # 数据库查询路由（前缀: "#"）
+        DB_QUERY_PREFIX = "#"
         if text.startswith(DB_QUERY_PREFIX):
             real_question = text[len(DB_QUERY_PREFIX):].lstrip("：: ").strip()
             if real_question:
                 await _handle_nl2sql_stream(chat_id, real_question, sender_id, sender_name)
             else:
-                await _send_text_reply(chat_id, "请在 查询数据库 后输入你要查询的问题")
+                await _send_text_reply(chat_id, "请在 # 后输入你要查询的问题")
             return
 
         logger.info(f"飞书消息: user={sender_name}({sender_id}), text={text[:100]}")
@@ -285,16 +285,30 @@ async def _handle_nl2sql_stream(
             columns = result.get("columns", [])
             row_count = result.get("row_count", 0)
 
-            # 数据表格（优化展示：去技术列、格式化日期和数字）
-            table = _build_result_table(columns, rows, row_count)
-            content = f"{answer}{table}"
+            # 卡片元素：摘要 + 数据表格
+            card_elements = [
+                {"tag": "markdown", "content": answer},
+            ]
+            if columns and rows:
+                tbl = _build_table_element(columns, rows, max_rows=20, max_cols=10)
+                if tbl:
+                    card_elements.append(tbl)
+
+            ok = await _update_card_msg(message_id, elements=card_elements, version=1)
+            if not ok:
+                # 表格渲染失败时（如飞书 table 组件格式不兼容），用纯文本 + markdown 表格兜底
+                logger.warning("卡片 table 更新失败，回退纯文本表格")
+                fallback_text = answer
+                if columns and rows:
+                    fallback_text += _build_result_table(columns, rows, row_count)
+                fallback_text = fallback_text[:2800]
+                ok2 = await _update_card_msg(message_id, text=fallback_text, version=1)
+                if not ok2:
+                    await _send_text_reply(chat_id, fallback_text[:2000])
         else:
             error_msg = result.get('error', '')
             logger.error(f"NL2SQL 查询失败: {error_msg}")
-            content = "抱歉，查询数据库时出了一点问题，你可以换个方式再问一次试试。"
-
-        # 5. 发送最终卡片
-        await _update_stream_card_final(chat_id, message_id, content, [], "")
+            await _update_card_msg(message_id, text="抱歉，查询数据库时出了一点问题，你可以换个方式再问一次试试。")
 
     except Exception as e:
         logger.error(f"NL2SQL 处理异常: {e}", exc_info=True)
@@ -380,6 +394,96 @@ def _build_result_table(columns: list[str], rows: list[tuple], row_count: int) -
     return table
 
 
+def _build_table_element(
+    columns: list[str], rows: list[tuple], max_rows: int = 20, max_cols: int = 10
+) -> dict | None:
+    """构建飞书卡片 table 元素。
+
+    rows 格式为对象数组: [{"col_name": "val"}, ...]（key 对应 columns[].name）。
+    """
+    if not columns or not rows:
+        return None
+
+    # 过滤隐藏列并限制列数
+    visible_idx = [i for i, c in enumerate(columns) if c.lower() not in _HIDDEN_COLUMNS]
+    if not visible_idx:
+        visible_idx = list(range(len(columns)))
+    visible_idx = visible_idx[:max_cols]
+
+    # 构建唯一的列标识名（处理 JOIN 导致的重复列名）
+    def _make_unique_names(indices: list[int]) -> list[str]:
+        seen: dict[str, int] = {}
+        result = []
+        for i in indices:
+            raw = columns[i]
+            # 列名只保留字母数字和下划线，飞书 table 要求合法标识符
+            safe = re.sub(r"[^a-zA-Z0-9_]", "_", raw).strip("_") or f"col_{i}"
+            if safe not in seen:
+                seen[safe] = 0
+                result.append(safe)
+            else:
+                seen[safe] += 1
+                result.append(f"{safe}_{seen[safe]}")
+        return result
+
+    col_names = _make_unique_names(visible_idx)
+
+    # 推断列数据类型
+    def infer_type(col: str, sample_val) -> str:
+        col_lower = col.lower()
+        if any(kw in col_lower for kw in _RATE_COLUMNS):
+            return "number"
+        if any(kw in col_lower for kw in _MONEY_COLUMNS):
+            return "number"
+        if isinstance(sample_val, (int, float)):
+            return "number"
+        return "text"
+
+    sample_row = rows[0] if rows else []
+    col_defs = []
+    col_types = []  # 记录每列的 data_type，用于行值类型判断
+    for j, i in enumerate(visible_idx):
+        c = columns[i]
+        sample = sample_row[i] if i < len(sample_row) else ""
+        col_types.append(infer_type(c, sample))
+        col_defs.append({
+            "name": col_names[j],
+            "display_name": c,
+            "data_type": col_types[-1],
+        })
+
+    # 构建行数据（对象数组格式，key 对应 column name）
+    # number 列传数值而非字符串，否则飞书可能拒绝渲染
+    table_rows = []
+    for r in rows[:max_rows]:
+        row_obj = {}
+        for j, i in enumerate(visible_idx):
+            if i < len(r):
+                raw_val = r[i]
+                if raw_val is None:
+                    row_obj[col_names[j]] = "-"
+                elif col_types[j] == "number":
+                    if isinstance(raw_val, (int, float)):
+                        row_obj[col_names[j]] = raw_val
+                    else:
+                        try:
+                            row_obj[col_names[j]] = float(str(raw_val))
+                        except (ValueError, TypeError):
+                            row_obj[col_names[j]] = _fmt_val(columns[i], raw_val)
+                else:
+                    row_obj[col_names[j]] = _fmt_val(columns[i], raw_val)
+            else:
+                row_obj[col_names[j]] = "-"
+        table_rows.append(row_obj)
+
+    return {
+        "tag": "table",
+        "columns": col_defs,
+        "rows": table_rows,
+        "row_height": "low",
+    }
+
+
 # ---- 发消息/卡片 ----
 
 async def _send_text_reply(chat_id: str, text: str) -> None:
@@ -459,25 +563,34 @@ async def _send_card_msg(chat_id: str, text: str) -> str:
 
 
 async def _update_card_msg(
-    message_id: str, text: str, version: int = 0
-) -> None:
-    """更新卡片消息。version > 0 时跳过过期更新防止竞态覆盖。"""
+    message_id: str, text: str = "", version: int = 0, elements: list[dict] | None = None
+) -> bool:
+    """更新卡片消息。传 elements 时使用自定义元素列表，否则用默认 markdown。
+
+    Returns:
+        True 表示更新成功，False 表示失败。
+    """
     global _card_version
     if version > 0:
         latest = _card_version.get(message_id, 0)
         if version < latest:
-            return
+            return True  # 被更新的版本覆盖，不算失败
         _card_version[message_id] = version
+
+    if elements is None:
+        elements = [{"tag": "markdown", "content": text}]
 
     token = await _get_tenant_access_token()
     url = f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id}"
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-    body = {"content": json.dumps({"elements": [{"tag": "markdown", "content": text}]})}
+    body = {"content": json.dumps({"elements": elements})}
 
     client = await _get_card_client()
     resp = await client.patch(url, headers=headers, json=body)
     if resp.status_code != 200:
         logger.error(f"飞书消息更新失败: {resp.status_code} {resp.text[:500]}")
+        return False
+    return True
 
 
 # ---- 思考动画 ----
