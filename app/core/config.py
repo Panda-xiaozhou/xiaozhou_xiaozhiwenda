@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     log_file: str = "logs/app.log"
 
+    # 飞书多维表格（Bitable）
+    bitable_max_rows: int = 5000
+    bitable_batch_size: int = 500
+    bitable_base_name_prefix: str = "小智数据查询"
+
     # RAG 参数
     chunk_size: int = 500
     chunk_overlap: int = 150

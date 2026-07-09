@@ -93,9 +93,19 @@ async def _handle_message_stream(data: dict) -> None:
             await _send_text_reply(chat_id, "请发送文字问题，我来帮您解答。")
             return
 
-        # 数据库查询路由（前缀: "#"）
+        # 数据库查询路由
+        # "##" → 导出飞书多维表格    "#" → 卡片内联表格预览
+        BITABLE_QUERY_PREFIX = "##"
         DB_QUERY_PREFIX = "#"
-        if text.startswith(DB_QUERY_PREFIX):
+
+        if text.startswith(BITABLE_QUERY_PREFIX):
+            real_question = text[len(BITABLE_QUERY_PREFIX):].lstrip("：: ").strip()
+            if real_question:
+                await _handle_nl2sql_bitable(chat_id, real_question, sender_id, sender_name)
+            else:
+                await _send_text_reply(chat_id, "请在 ## 后输入你要查询的问题")
+            return
+        elif text.startswith(DB_QUERY_PREFIX):
             real_question = text[len(DB_QUERY_PREFIX):].lstrip("：: ").strip()
             if real_question:
                 await _handle_nl2sql_stream(chat_id, real_question, sender_id, sender_name)
@@ -235,6 +245,183 @@ async def _handle_message_stream(data: dict) -> None:
                 await db_gen.aclose()
             except Exception:
                 pass
+
+
+async def _handle_nl2sql_bitable(
+    chat_id: str, question: str, sender_id: str, sender_name: str
+) -> None:
+    """NL2SQL + 多维表格导出 —— "##" 前缀触发。"""
+    db_gen = None
+    db_session = None
+
+    try:
+        # 1. 发送初始卡片并启动动画
+        message_id = await _send_stream_card(chat_id, "小智正在查询数据库并生成多维表格")
+        if not message_id:
+            await _send_text_reply(chat_id, "抱歉，服务暂时不可用，请稍后重试。")
+            return
+        anim_task = asyncio.create_task(
+            _animate_dots(chat_id, message_id, "小智正在查询数据库并生成多维表格")
+        )
+
+        try:
+            from app.api.deps import get_db, get_deepseek_client, get_siliconflow_client
+
+            db_gen = get_db()
+            db_session = await db_gen.__anext__()
+
+            deepseek = get_deepseek_client()
+            embed_client, _ = get_siliconflow_client()
+
+            from app.rag.nl2sql import nl2sql_query
+
+            result = await nl2sql_query(
+                question=question,
+                embed_client=embed_client,
+                llm_client=deepseek,
+                db_session=db_session,
+            )
+        finally:
+            anim_task.cancel()
+            try:
+                await anim_task
+            except asyncio.CancelledError:
+                pass
+
+        # 2. 查询失败
+        if not result["success"]:
+            error_msg = result.get("error", "未知错误")
+            logger.error(f"NL2SQL bitable 查询失败: {error_msg}")
+            await _update_card_msg(
+                message_id,
+                text=f"查询数据库时出了问题：{error_msg[:200]}",
+                version=1,
+            )
+            return
+
+        columns = result.get("columns", [])
+        rows = result.get("rows", [])
+        row_count = result.get("row_count", 0)
+        answer = result.get("answer", "查询完成")
+
+        if not columns or not rows:
+            await _update_card_msg(
+                message_id,
+                text=f"{answer}\n\n查询结果为空，无需生成多维表格。",
+                version=1,
+            )
+            return
+
+        # 3. 生成多维表格（第二阶段动画）
+        await _update_card_msg(message_id, text="小智正在生成多维表格", version=1)
+        anim_task2 = asyncio.create_task(
+            _animate_dots(chat_id, message_id, "小智正在生成多维表格")
+        )
+
+        try:
+            from app.services.bitable_service import create_bitable_from_query
+            from app.core.config import settings
+
+            token = await _get_tenant_access_token()
+            http_client = await _get_card_client()
+
+            bitable_result = await create_bitable_from_query(
+                question=question,
+                columns=columns,
+                rows=rows,
+                row_count=row_count,
+                token=token,
+                client=http_client,
+                max_rows=settings.bitable_max_rows,
+                batch_size=settings.bitable_batch_size,
+                base_name_prefix=settings.bitable_base_name_prefix,
+            )
+        finally:
+            anim_task2.cancel()
+            try:
+                await anim_task2
+            except asyncio.CancelledError:
+                pass
+
+        # 4. 发送结果
+        if bitable_result.success:
+            await _send_bitable_result_card(
+                chat_id=chat_id,
+                message_id=message_id,
+                answer=answer,
+                row_count=row_count,
+                actual_count=bitable_result.row_count,
+                base_url=bitable_result.base_url,
+            )
+        else:
+            # 降级：多维表格创建失败，回退到内联表格
+            logger.warning(f"Bitable 创建失败，降级为内联表格: {bitable_result.error}")
+            card_elements = [
+                {
+                    "tag": "markdown",
+                    "content": "多维表格生成失败，以下为内联表格展示：\n\n" + answer,
+                },
+            ]
+            tbl = _build_table_element(columns, rows, max_rows=30, max_cols=10)
+            if tbl:
+                card_elements.append(tbl)
+            ok = await _update_card_msg(message_id, elements=card_elements, version=1)
+            if not ok:
+                fallback_text = answer + _build_result_table(columns, rows, row_count)
+                fallback_text = fallback_text[:2800]
+                ok2 = await _update_card_msg(message_id, text=fallback_text, version=1)
+                if not ok2:
+                    await _send_text_reply(chat_id, fallback_text[:2000])
+
+    except Exception as e:
+        logger.error(f"NL2SQL bitable 处理异常: {e}", exc_info=True)
+        await _send_text_reply(chat_id, "生成多维表格时发生异常，请稍后重试。")
+
+    finally:
+        if db_gen is not None:
+            try:
+                await db_gen.aclose()
+            except Exception:
+                pass
+
+
+async def _send_bitable_result_card(
+    chat_id: str,
+    message_id: str,
+    answer: str,
+    row_count: int,
+    actual_count: int,
+    base_url: str,
+) -> None:
+    """发送多维表格导出成功的交互卡片（含跳转按钮）。"""
+    truncated = answer[:1000]
+    count_note = ""
+    if actual_count < row_count:
+        count_note = f"（已写入前 {actual_count} 行）"
+
+    summary = f"**查询结果**\n\n{truncated}\n\n共 {row_count} 行数据{count_note}"
+
+    elements = [
+        {"tag": "markdown", "content": summary},
+        {
+            "tag": "action",
+            "actions": [
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "查看多维表格"},
+                    "type": "primary",
+                    "url": base_url,
+                },
+            ],
+        },
+    ]
+
+    ok = await _update_card_msg(message_id, elements=elements, version=1)
+    if not ok:
+        fallback = f"{summary}\n\n点击链接查看：{base_url}"
+        ok2 = await _update_card_msg(message_id, text=fallback[:2800], version=1)
+        if not ok2:
+            await _send_text_reply(chat_id, fallback[:2000])
 
 
 async def _handle_nl2sql_stream(
