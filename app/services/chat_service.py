@@ -16,8 +16,17 @@ async def get_or_create_session(
     user_name: str,
     source: str,
     session: AsyncSession,
+    timeout_hours: int | None = None,
 ) -> ChatSession:
-    """获取最近的活跃会话或创建新会话。"""
+    """获取最近的活跃会话或创建新会话。
+
+    会话超过 timeout_hours 小时未活动则自动新建，避免跨天/跨周会话被错误续接。
+    timeout_hours 默认从配置读取（session_timeout_hours），也可以通过参数显式设置。
+    """
+    if timeout_hours is None:
+        from app.core.config import settings
+        timeout_hours = settings.session_timeout_hours
+
     stmt = (
         select(ChatSession)
         .where(ChatSession.user_id == user_id)
@@ -27,17 +36,22 @@ async def get_or_create_session(
     result = await session.execute(stmt)
     s = result.scalar_one_or_none()
 
-    if s is None:
-        s = ChatSession(
-            id=str(uuid.uuid4()),
-            user_id=user_id,
-            user_name=user_name,
-            source=source,
-        )
-        session.add(s)
-        await session.commit()
-        await session.refresh(s)
+    # 有历史会话且未超时则复用
+    if s is not None:
+        elapsed = (datetime.now() - s.updated_at).total_seconds()
+        if elapsed < timeout_hours * 3600:
+            return s
 
+    # 超时或无历史则新建
+    s = ChatSession(
+        id=str(uuid.uuid4()),
+        user_id=user_id,
+        user_name=user_name,
+        source=source,
+    )
+    session.add(s)
+    await session.commit()
+    await session.refresh(s)
     return s
 
 

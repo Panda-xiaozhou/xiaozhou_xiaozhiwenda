@@ -52,6 +52,7 @@ class Settings(BaseSettings):
     retriever_top_k: int = 20
     rerank_top_k: int = 5
     max_history_messages: int = 20
+    session_timeout_hours: int = 2  # 会话超时（小时），超时后自动新建
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 

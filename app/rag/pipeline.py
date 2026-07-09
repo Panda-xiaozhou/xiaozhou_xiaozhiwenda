@@ -65,11 +65,15 @@ async def run_rag_pipeline(
     # 4. Rerank
     ranked = await rerank_candidates(rewritten, candidates, rerank_client)
 
-    # 5. 对话历史摘要压缩
-    history_text = await summarize_history(history, llm_client) if len(history) > 10 else ""
+    # 5. 历史摘要压缩（长对话时生成摘要，作为额外上下文注入）
+    history_summary = await summarize_history(history, llm_client) if len(history) > 10 else ""
 
-    # 6. 生成
-    result = await generate_answer(question, ranked, llm_client, history=history_text)
+    # 6. 生成 —— 传原始 history_messages 给 LLM 做多轮理解
+    result = await generate_answer(question, ranked, llm_client, history_messages=history)
+
+    # 如果需要，将历史摘要注入回答的开头作为背景
+    if history_summary and result.get("answer"):
+        result["answer"] = f"[对话背景] {history_summary}\n\n{result['answer']}"
 
     # 7. 输出合规校验
     filtered_answer, modified = filter_sensitive(result["answer"])

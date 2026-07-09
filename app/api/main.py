@@ -22,8 +22,8 @@ from app.api.chat import router as chat_router
 from app.api.feishu import router as feishu_router
 
 app = FastAPI(
-    title="小智问答 RAG Service",
-    description="运营/客服知识智能问答系统，基于 RAG + 飞书机器人",
+    title="小智问答 - 电商运营智能助手",
+    description="电商运营知识智能问答系统，基于 RAG + 飞书机器人",
     version="0.1.0",
     lifespan=lifespan,
 )

@@ -1,7 +1,7 @@
 [project]
 name = "xiaozhiwenda"
 version = "0.1.0"
-description = "RAG-based intelligent Q&A system for operations and customer service"
+description = "RAG-based intelligent Q&A system for e-commerce operations"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",

@@ -1,3 +1,2 @@
-{"question": "如何申请退款？", "expected_answer": "退款流程：登录系统 → 订单管理 → 选择订单 → 点击申请退款", "relevant_docs": ["客服FAQ_v1.0"]}
 {"question": "新员工入职需要提交什么材料？", "expected_answer": "身份证复印件、学历证明、离职证明、体检报告", "relevant_docs": ["员工入职手册"]}
 {"question": "公司年假怎么计算？", "expected_answer": "入职满1年享受5天年假，此后每年增加1天，上限15天", "relevant_docs": ["考勤与休假管理办法"]}

@@ -5,6 +5,7 @@ import re
 import time
 import uuid
 
+import httpx
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from loguru import logger
 
@@ -16,6 +17,18 @@ router = APIRouter(prefix="/api/feishu", tags=["feishu"])
 # 飞书 Access Token 缓存（生产环境应换 Redis）
 _token_cache: dict = {}
 _token_expire_at: float = 0
+
+# 复用 httpx 客户端，避免每次请求创建新连接
+_card_client: httpx.AsyncClient | None = None
+
+# 卡片更新版本号，防止非阻塞中间更新覆盖最终卡片
+_card_version: dict[str, int] = {}
+
+async def _get_card_client() -> httpx.AsyncClient:
+    global _card_client
+    if _card_client is None:
+        _card_client = httpx.AsyncClient(timeout=httpx.Timeout(10.0))
+    return _card_client
 
 
 @router.post("/webhook")
@@ -57,6 +70,7 @@ async def feishu_webhook(request: Request, background_tasks: BackgroundTasks):
 async def _handle_message_stream(data: dict) -> None:
     """异步处理飞书消息 —— 流式 RAG 回答。"""
     try:
+        db_gen = None
         event = data.get("event", {})
         message = event.get("message", {})
         chat_id = message.get("chat_id", "")
@@ -79,27 +93,59 @@ async def _handle_message_stream(data: dict) -> None:
             await _send_text_reply(chat_id, "请发送文字问题，我来帮您解答。")
             return
 
-        logger.info(f"飞书消息: user={sender_name}({sender_id}), text={text[:100]}")
-
-        # 欢迎/帮助检测 —— 匹配时直接返回能力介绍，跳过 RAG
-        if _is_greeting_or_help(text):
-            await _send_welcome_card(chat_id)
+        # 数据库查询路由（前缀: "查询数据库"）
+        DB_QUERY_PREFIX = "查询数据库"
+        if text.startswith(DB_QUERY_PREFIX):
+            real_question = text[len(DB_QUERY_PREFIX):].lstrip("：: ").strip()
+            if real_question:
+                await _handle_nl2sql_stream(chat_id, real_question, sender_id, sender_name)
+            else:
+                await _send_text_reply(chat_id, "请在 查询数据库 后输入你要查询的问题")
             return
+
+        logger.info(f"飞书消息: user={sender_name}({sender_id}), text={text[:100]}")
 
         # 1. 发送初始卡片并启动思考动画
         message_id = await _send_stream_card(chat_id, "小智正在思考")
+        if not message_id:
+            logger.error("卡片创建失败（message_id 为空），回退纯文本")
+            await _send_text_reply(chat_id, "抱歉，服务暂时不可用，请稍后重试。")
+            return
         anim_task = asyncio.create_task(_animate_dots(chat_id, message_id, "小智正在思考"))
 
+        db_session = None
+        sess = None
+        history = []
+
         try:
-            # 2. 执行检索阶段（动画同时运行）
+            # 2. 获取数据库会话和对话历史
+            from app.api.deps import get_db
+            from app.services.chat_service import get_or_create_session, get_history, save_messages
+
+            db_gen = get_db()
+            db_session = await db_gen.__anext__()
+
+            try:
+                sess = await get_or_create_session(
+                    user_id=sender_id,
+                    user_name=sender_name,
+                    source="feishu",
+                    session=db_session,
+                )
+                history = await get_history(sess.id, db_session)
+                logger.info(f"会话 {sess.id}: user={sender_id}, 历史消息数={len(history)}")
+            except Exception as e:
+                logger.error(f"会话初始化失败: {e}", exc_info=True)
+
+            # 3. 执行检索阶段（动画同时运行）
             from app.api.deps import get_deepseek_client, get_siliconflow_client
 
             deepseek = get_deepseek_client()
             embed_client, rerank_client = get_siliconflow_client()
 
-            # Query 改写
+            # Query 改写（带历史）
             from app.rag.retrieval.query_rewrite import rewrite_query
-            rewritten = await rewrite_query(text, [], deepseek)
+            rewritten = await rewrite_query(text, history, deepseek)
 
             # 检索
             from app.rag.retrieval.hybrid_retriever import hybrid_retrieve
@@ -110,14 +156,13 @@ async def _handle_message_stream(data: dict) -> None:
             ranked = await rerank_candidates(rewritten, candidates, rerank_client, top_k=20) if candidates else []
         finally:
             anim_task.cancel()
-            # 等待取消完成
             try:
                 await anim_task
             except asyncio.CancelledError:
                 pass
 
-        # 2.5 按得分阈值过滤，低分排除
-        SCORE_THRESHOLD = 0.6
+        # 2.5 按得分阈值过滤
+        SCORE_THRESHOLD = 0.4
         ranked = [r for r in ranked if r.get("rerank_score", 0) >= SCORE_THRESHOLD]
         top_score = ranked[0].get("rerank_score", 0) if ranked else 0
         logger.info(
@@ -125,43 +170,23 @@ async def _handle_message_stream(data: dict) -> None:
         )
 
         if not ranked:
-            # 宽泛检索并生成追问建议
-            broad_candidates = await hybrid_retrieve(rewritten, embed_client, top_k=30)
-            if broad_candidates:
-                from app.rag.generation.generator import generate_suggested_questions
+            # 知识库无高相关匹配时，传空上下文给 LLM，让聊天助手自行应对
+            ranked = []
 
-                suggestions = await generate_suggested_questions(
-                    text, broad_candidates, deepseek
-                )
-                if suggestions:
-                    lines = "\n".join(f"**{i}. {q}**" for i, q in enumerate(suggestions, 1))
-                    reply = (
-                        f"抱歉，当前知识库中没有找到关于「{text[:50]}」的相关内容。\n\n"
-                        f"您是不是想问以下问题：\n\n{lines}"
-                    )
-                else:
-                    reply = "抱歉，当前知识库中没有找到相关内容，建议联系人工处理。"
-            else:
-                reply = "抱歉，当前知识库中没有找到相关内容，建议联系人工处理。"
-
-            await _update_stream_card_final(
-                chat_id, message_id, reply, [], ""
-            )
-            return
-
-        # 3. 开始流式生成回答
+        # 4. 开始流式生成回答
         from app.rag.generation.generator import generate_answer_stream
 
-        session_id = str(uuid.uuid4())
+        session_id = sess.id if sess else str(uuid.uuid4())
         full_answer = ""
         citations = []
-        last_len = 0       # 上次更新时的文字长度
-        last_update = 0.0  # 上次更新时间
-        min_interval = 1.5   # 最小更新间隔（秒）
-        min_new_chars = 40   # 至少累积这么多新字符才更新
+        last_len = 0
+        last_update = 0.0
+        min_interval = 0.1
+        min_new_chars = 8
+        version = 0
 
         async for chunk_data in generate_answer_stream(
-            text, ranked, deepseek, history=""
+            text, ranked, deepseek, history_messages=history
         ):
             full_answer = chunk_data["answer"]
             if chunk_data["done"]:
@@ -171,7 +196,6 @@ async def _handle_message_stream(data: dict) -> None:
             new_chars = len(full_answer) - last_len
             elapsed = now - last_update
 
-            # 累积足够文字且间隔足够才更新，或者已是最后一块
             should_update = (
                 chunk_data["done"]
                 or (new_chars >= min_new_chars and elapsed >= min_interval)
@@ -181,25 +205,185 @@ async def _handle_message_stream(data: dict) -> None:
                 last_update = now
                 last_len = len(full_answer)
                 if chunk_data["done"]:
+                    if sess and db_session:
+                        try:
+                            await save_messages(
+                                sess.id, text, full_answer, citations, db_session
+                            )
+                            logger.info(f"消息已保存: session={sess.id}")
+                        except Exception as e:
+                            logger.error(f"保存消息失败: {e}", exc_info=True)
+
+                    version += 1
                     await _update_stream_card_final(
-                        chat_id, message_id, full_answer, citations, session_id
+                        chat_id, message_id, full_answer, citations, session_id, version
                     )
                 else:
-                    clean = re.sub(r"\s*\[[\d,\s]+\]", "", full_answer)
-                    await _update_stream_card(
-                        chat_id, message_id, f"小智正在回答...\n\n{clean[:2900]}"
+                    version += 1
+                    clean = re.sub(r"\s*\[[\d,\s]+\]", "", full_answer).strip()
+                    asyncio.create_task(
+                        _update_stream_card(chat_id, message_id, clean[-800:], version)
                     )
 
     except Exception as e:
         logger.error(f"飞书消息处理异常: {e}", exc_info=True)
+
+    finally:
+        # 确保 DB 会话被关闭
+        if db_gen is not None:
+            try:
+                await db_gen.aclose()
+            except Exception:
+                pass
+
+
+async def _handle_nl2sql_stream(
+    chat_id: str, question: str, sender_id: str, sender_name: str
+) -> None:
+    """NL2SQL 流式处理 —— 自然语言查询数据库。"""
+    db_gen = None
+    db_session = None
+
+    try:
+        # 1. 发送初始消息并启动动画
+        message_id = await _send_stream_card(chat_id, "小智正在查询数据库")
+        if not message_id:
+            await _send_text_reply(chat_id, "抱歉，服务暂时不可用，请稍后重试。")
+            return
+        anim_task = asyncio.create_task(_animate_dots(chat_id, message_id, "小智正在查询数据库"))
+
+        try:
+            # 2. 获取数据库会话和客户端
+            from app.api.deps import get_db, get_deepseek_client, get_siliconflow_client
+
+            db_gen = get_db()
+            db_session = await db_gen.__anext__()
+
+            deepseek = get_deepseek_client()
+            embed_client, _ = get_siliconflow_client()
+
+            # 3. 执行 NL2SQL
+            from app.rag.nl2sql import nl2sql_query
+
+            result = await nl2sql_query(
+                question=question,
+                embed_client=embed_client,
+                llm_client=deepseek,
+                db_session=db_session,
+            )
+        finally:
+            anim_task.cancel()
+            try:
+                await anim_task
+            except asyncio.CancelledError:
+                pass
+
+        # 4. 构建回复内容
+        if result["success"]:
+            answer = result.get("answer", "查询完成")
+            rows = result.get("rows", [])
+            columns = result.get("columns", [])
+            row_count = result.get("row_count", 0)
+
+            # 数据表格（优化展示：去技术列、格式化日期和数字）
+            table = _build_result_table(columns, rows, row_count)
+            content = f"{answer}{table}"
+        else:
+            error_msg = result.get('error', '')
+            logger.error(f"NL2SQL 查询失败: {error_msg}")
+            content = "抱歉，查询数据库时出了一点问题，你可以换个方式再问一次试试。"
+
+        # 5. 发送最终卡片
+        await _update_stream_card_final(chat_id, message_id, content, [], "")
+
+    except Exception as e:
+        logger.error(f"NL2SQL 处理异常: {e}", exc_info=True)
+        await _send_text_reply(chat_id, "查询数据库时发生异常，请稍后重试。")
+
+    finally:
+        if db_gen is not None:
+            try:
+                await db_gen.aclose()
+            except Exception:
+                pass
+
+
+# ---- 结果表格格式化 ----
+
+# 内部技术列，默认隐藏
+_HIDDEN_COLUMNS = {"created_at", "updated_at"}
+
+# 日期列后缀
+_DATE_COLUMNS = {"_date", "_at"}  # order_date, open_date, start_date, end_date, register_date
+
+# 金额列后缀
+_MONEY_COLUMNS = {"amount", "price", "cost", "budget", "sales"}
+
+# 转化率列
+_RATE_COLUMNS = {"rate", "roi"}
+
+
+def _fmt_val(col: str, val) -> str:
+    """根据列名智能格式化单个单元格的值。"""
+    if val is None:
+        return "-"
+
+    col_lower = col.lower()
+
+    # 日期类型
+    if isinstance(val, str) and len(val) >= 19 and val[4] == "-" and val[10] == " ":
+        return val[:10]  # 去时间部分，只留 YYYY-MM-DD
+
+    # 浮点数格式化
+    if isinstance(val, float):
+        # 转化率列
+        if any(kw in col_lower for kw in _RATE_COLUMNS):
+            return f"{val * 100:.2f}%"
+        # 金额/数量列
+        if any(kw in col_lower for kw in _MONEY_COLUMNS):
+            return f"{val:,.2f}"
+        # 普通浮点
+        return f"{val:.2f}"
+
+    return str(val)
+
+
+def _build_result_table(columns: list[str], rows: list[tuple], row_count: int) -> str:
+    """构建优化后的数据展示表格。"""
+    if not columns or not rows:
+        return ""
+
+    # 过滤隐藏列
+    visible_idx = [i for i, c in enumerate(columns) if c.lower() not in _HIDDEN_COLUMNS]
+    if not visible_idx:
+        visible_idx = list(range(len(columns)))
+
+    visible_cols = [columns[i] for i in visible_idx]
+
+    # 列名美化（去掉下划线前缀，首字母大写处理）
+    # 简单保留原始列名即可，不做过度翻译
+
+    table = f"\n\n**查询结果**（共{row_count}行，展示前10行）\n\n"
+
+    # 表头
+    table += "| " + " | ".join(visible_cols) + " |\n"
+    table += "| " + " | ".join(["---"] * len(visible_cols)) + " |\n"
+
+    # 数据行
+    for r in rows[:10]:
+        cells = [_fmt_val(columns[i], r[i]) for i in visible_idx]
+        table += "| " + " | ".join(cells) + " |\n"
+
+    if row_count > 10:
+        table += f"\n*... 还有 {row_count - 10} 行结果未展示*"
+
+    return table
 
 
 # ---- 发消息/卡片 ----
 
 async def _send_text_reply(chat_id: str, text: str) -> None:
     """发送纯文本回复。"""
-    import httpx
-
     token = await _get_tenant_access_token()
     url = "https://open.feishu.cn/open-apis/im/v1/messages"
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
@@ -209,28 +393,26 @@ async def _send_text_reply(chat_id: str, text: str) -> None:
         "content": json.dumps({"text": text}),
     }
 
-    async with httpx.AsyncClient(timeout=10) as client:
-        resp = await client.post(url, params={"receive_id_type": "chat_id"}, headers=headers, json=body)
-        if resp.status_code != 200:
-            logger.error(f"飞书回复失败: {resp.status_code} {resp.text[:500]}")
+    client = await _get_card_client()
+    resp = await client.post(url, params={"receive_id_type": "chat_id"}, headers=headers, json=body)
+    if resp.status_code != 200:
+        logger.error(f"飞书回复失败: {resp.status_code} {resp.text[:500]}")
 
 
 async def _send_stream_card(chat_id: str, status_text: str) -> str:
-    """发送初始状态卡片，返回 message_id 供后续更新。"""
-    import httpx
-
-    return await _do_send_card(chat_id, status_text, False)
+    """发送初始文本消息，返回 message_id 供后续流式更新。"""
+    return await _send_card_msg(chat_id, status_text)
 
 
-async def _update_stream_card(chat_id: str, message_id: str, content: str) -> None:
-    """更新流式卡片内容（不带引用和按钮）。"""
-    await _do_update_card(message_id, content, False)
+async def _update_stream_card(chat_id: str, message_id: str, content: str, version: int = 0) -> None:
+    """更新流式文本消息（不带引用）。"""
+    await _update_card_msg(message_id, content, version=version)
 
 
 async def _update_stream_card_final(
-    chat_id: str, message_id: str, answer: str, citations: list[dict], session_id: str
+    chat_id: str, message_id: str, answer: str, citations: list[dict], session_id: str, version: int = 0
 ) -> None:
-    """更新为最终卡片（含引用和反馈按钮）。"""
+    """更新为最终文本消息（含参考来源）。"""
 
     # 去除回答中的引用标记 [1] [2,3] 等
     clean_answer = re.sub(r"\s*\[[\d,\s]+\]", "", answer)
@@ -251,68 +433,51 @@ async def _update_stream_card_final(
                 ref_lines += f"\n- {title}"
 
     content = f"{clean_answer[:2800]}{ref_lines}"
-    await _do_update_card(message_id, content, True, session_id)
+    await _update_card_msg(message_id, content, version=version)
 
 
-async def _do_send_card(chat_id: str, content: str, final: bool, session_id: str = "") -> str:
-    """发送卡片消息，返回 message_id。"""
-    import httpx
-
+async def _send_card_msg(chat_id: str, text: str) -> str:
+    """发送卡片消息，返回 message_id 供后续流式更新。"""
     token = await _get_tenant_access_token()
     url = "https://open.feishu.cn/open-apis/im/v1/messages"
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-
-    elements = [
-        {"tag": "markdown", "content": content},
-    ]
-
-    card = {
-        "header": {"title": {"tag": "plain_text", "content": "小智问答"}, "template": "blue"},
-        "elements": elements,
-    }
-
     body = {
         "receive_id": chat_id,
         "msg_type": "interactive",
-        "content": json.dumps(card),
+        "content": json.dumps({"elements": [{"tag": "markdown", "content": text}]}),
     }
 
-    async with httpx.AsyncClient(timeout=10) as client:
-        resp = await client.post(url, params={"receive_id_type": "chat_id"}, headers=headers, json=body)
-        if resp.status_code != 200:
-            logger.error(f"飞书卡片发送失败: {resp.status_code} {resp.text[:500]}")
-            return ""
+    client = await _get_card_client()
+    resp = await client.post(url, params={"receive_id_type": "chat_id"}, headers=headers, json=body)
+    if resp.status_code != 200:
+        logger.error(f"飞书消息发送失败: {resp.status_code} {resp.text[:500]}")
+        return ""
 
-        data = resp.json()
-        msg_id = data.get("data", {}).get("message_id", "")
-        return msg_id
+    data = resp.json()
+    msg_id = data.get("data", {}).get("message_id", "")
+    return msg_id
 
 
-async def _do_update_card(
-    message_id: str, content: str, final: bool, session_id: str = ""
+async def _update_card_msg(
+    message_id: str, text: str, version: int = 0
 ) -> None:
-    """更新已发送的卡片消息。"""
-    import httpx
+    """更新卡片消息。version > 0 时跳过过期更新防止竞态覆盖。"""
+    global _card_version
+    if version > 0:
+        latest = _card_version.get(message_id, 0)
+        if version < latest:
+            return
+        _card_version[message_id] = version
 
     token = await _get_tenant_access_token()
     url = f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id}"
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    body = {"content": json.dumps({"elements": [{"tag": "markdown", "content": text}]})}
 
-    elements = [
-        {"tag": "markdown", "content": content},
-    ]
-
-    card = {
-        "header": {"title": {"tag": "plain_text", "content": "小智问答"}, "template": "blue"},
-        "elements": elements,
-    }
-
-    body = {"content": json.dumps(card)}
-
-    async with httpx.AsyncClient(timeout=10) as client:
-        resp = await client.patch(url, headers=headers, json=body)
-        if resp.status_code != 200:
-            logger.error(f"飞书卡片更新失败: {resp.status_code} {resp.text[:500]}")
+    client = await _get_card_client()
+    resp = await client.patch(url, headers=headers, json=body)
+    if resp.status_code != 200:
+        logger.error(f"飞书消息更新失败: {resp.status_code} {resp.text[:500]}")
 
 
 # ---- 思考动画 ----
@@ -325,7 +490,7 @@ async def _animate_dots(chat_id: str, message_id: str, base_text: str) -> None:
         while True:
             dots = "." * frames[i % len(frames)]
             # 发射后不管，不等待 HTTP 响应，保证动画节奏稳定 0.5s
-            asyncio.create_task(_do_update_card(message_id, f"{base_text}{dots}", False))
+            asyncio.create_task(_update_card_msg(message_id, f"{base_text}{dots}"))
             i += 1
             await asyncio.sleep(0.5)
     except asyncio.CancelledError:
@@ -333,43 +498,35 @@ async def _animate_dots(chat_id: str, message_id: str, base_text: str) -> None:
         pass
 
 
-# ---- 欢迎引导 ----
+# 不再使用硬编码欢迎文本，改为动态生成
+_WELCOME_FALLBACK = (
+    "你好，我是小智，你的电商运营知识助手。\n\n"
+    "我可以帮你查询运营管理相关的各类问题，"
+    "包括 SOP 流程、活动策划、数据分析、KPI 考核、内容规范等。\n\n"
+    "请直接输入你的问题，我会基于知识库为你提供准确解答。"
+)
 
-_GREETING_PATTERNS = [
-    "你好", "您好", "嗨", "hi", "hello", "hey",
-    "在吗", "在不在", "在么",
-]
-_HELP_PATTERNS = [
-    "能做什么", "能干啥", "有什么功能", "能帮我", "能帮我什么",
-    "会什么", "会干啥", "你会什么", "怎么用", "如何使用",
-    "使用说明", "使用指南", "帮助", "help", "可以查",
-    "能查什么", "能查啥", "可以问", "能问什么",
-]
-
-
-def _is_greeting_or_help(text: str) -> bool:
-    """检测用户消息是否为问候或能力询问。"""
-    text_lower = text.strip().lower()
-    for p in _GREETING_PATTERNS:
-        if p in text_lower:
-            return True
-    for p in _HELP_PATTERNS:
-        if p in text_lower:
-            return True
-    return False
+# 动态欢迎消息缓存
+_welcome_cache: dict[str, tuple[float, str]] = {}  # key -> (expire_time, text)
 
 
 async def _send_welcome_card(chat_id: str) -> None:
-    """发送欢迎/能力介绍卡片。"""
-    from app.api.deps import get_deepseek_client
-    from app.rag.generation.generator import generate_welcome_message
+    """发送欢迎/能力介绍卡片。
 
+    优先使用动态生成的能力介绍（基于知识库真实文档标题），
+    LLM 失败时回退到静态文本。
+    """
     message_id = await _send_stream_card(chat_id, "小智正在思考")
-    anim_task = asyncio.create_task(_animate_dots(chat_id, message_id, "小智正在思考"))
+    if not message_id:
+        await _send_text_reply(chat_id, _WELCOME_FALLBACK)
+        return
 
+    anim_task = asyncio.create_task(_animate_dots(chat_id, message_id, "小智正在思考"))
     try:
-        deepseek = get_deepseek_client()
-        welcome_text = await generate_welcome_message(deepseek)
+        welcome_text = await _generate_dynamic_welcome()
+    except Exception as e:
+        logger.warning(f"动态欢迎生成失败: {e}，使用静态回退")
+        welcome_text = _WELCOME_FALLBACK
     finally:
         anim_task.cancel()
         try:
@@ -380,12 +537,95 @@ async def _send_welcome_card(chat_id: str) -> None:
     await _update_stream_card_final(chat_id, message_id, welcome_text, [], "")
 
 
+async def _generate_dynamic_welcome() -> str:
+    """基于知识库真实文档标题，通过 LLM 动态生成能力介绍。
+
+    结果缓存 1 小时，避免重复 LLM 调用。
+    """
+    global _welcome_cache
+
+    cache_key = "welcome"
+    now = time.time()
+
+    if cache_key in _welcome_cache:
+        expire, cached_text = _welcome_cache[cache_key]
+        if now < expire:
+            return cached_text
+
+    # 从标题映射文件中提取唯一的规范化标题
+    import json as _json
+    import os as _os
+
+    map_path = _os.path.join(
+        _os.path.dirname(__file__), "..", "..", "config", "doc_title_map.json"
+    )
+    map_path = _os.path.normpath(map_path)
+    try:
+        with open(map_path, "r", encoding="utf-8") as f:
+            title_map = _json.load(f)
+    except Exception as e:
+        logger.warning(f"标题映射文件加载失败: {e}")
+        return _WELCOME_FALLBACK
+
+    # 取非歧义键的规范化标题作为唯一集合
+    seen_titles: set[str] = set()
+    unique_titles: list[str] = []
+    for raw_title in title_map:
+        resolved = title_map[raw_title]
+        if resolved and resolved not in seen_titles and len(resolved) >= 4:
+            seen_titles.add(resolved)
+            unique_titles.append(resolved)
+
+    if not unique_titles:
+        return _WELCOME_FALLBACK
+
+    # 提取所有运营主题
+    ops_keywords = ["运营", "活动", "内容", "社交媒体", "用户增长", "数据分析",
+                    "竞品", "SEO", "EDM", "广告", "供应商", "库存", "供应链",
+                    "定价", "促销", "KOL", "品牌", "危机", "KPI", "预算", "周报",
+                    "月报", "培训", "SOP", "产品上架", "私域"]
+
+    ops_titles = [t for t in unique_titles
+                  if any(kw in t for kw in ops_keywords)]
+    if not ops_titles:
+        return _WELCOME_FALLBACK
+
+    topic_lines = "、".join(ops_titles[:20])
+
+    from app.api.deps import get_deepseek_client
+    from app.llm.base import ChatMessage
+
+    deepseek = get_deepseek_client()
+    prompt = f"""你是一个智能助手"小智"的自我介绍生成器。请基于下方知识库覆盖的主题，生成一段友好、简洁的自我介绍。
+
+## 知识库覆盖主题
+{topic_lines}
+
+## 要求
+1. 以"你好，我是小智"开头，说明自己是电商运营知识助手
+2. 概括能帮运营人员解决什么，简要列举 3-5 个典型使用场景
+3. 结尾邀请用户直接提问
+4. 总字数 250-350 字，禁止使用 Emoji
+5. 场景列表每行以"**-** "开头，便于阅读"""
+
+    messages = [ChatMessage(role="user", content=prompt)]
+
+    try:
+        resp = await deepseek.chat(messages, temperature=0.3, max_tokens=512)
+        welcome_text = resp.content.strip()
+        # 缓存 1 小时
+        _welcome_cache[cache_key] = (now + 3600, welcome_text)
+        logger.info(f"动态欢迎消息已生成并缓存（{len(welcome_text)} 字）")
+        return welcome_text
+    except Exception as e:
+        logger.warning(f"动态欢迎 LLM 生成失败: {e}")
+        return _WELCOME_FALLBACK
+
+
 # ---- Token 管理 ----
 
 async def _get_tenant_access_token() -> str:
     """获取飞书 tenant_access_token（带缓存）。"""
-    import httpx
-
     global _token_cache, _token_expire_at
 
     now = time.time()
@@ -399,11 +639,11 @@ async def _get_tenant_access_token() -> str:
     url = "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal"
     body = {"app_id": settings.feishu_app_id, "app_secret": settings.feishu_app_secret}
 
-    async with httpx.AsyncClient(timeout=10) as client:
-        resp = await client.post(url, json=body)
-        data = resp.json()
-        token = data.get("tenant_access_token", "")
-        expire = data.get("expire", 7200)
-        _token_cache["token"] = token
-        _token_expire_at = now + expire - 60  # 提前 1 分钟刷新
-        return token
+    client = await _get_card_client()
+    resp = await client.post(url, json=body)
+    data = resp.json()
+    token = data.get("tenant_access_token", "")
+    expire = data.get("expire", 7200)
+    _token_cache["token"] = token
+    _token_expire_at = now + expire - 60  # 提前 1 分钟刷新
+    return token

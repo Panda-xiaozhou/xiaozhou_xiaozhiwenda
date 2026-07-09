@@ -1,7 +1,7 @@
 """知识管理后台 API —— 文件上传、飞书同步、状态查询、索引管理。"""
 import os
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db
@@ -20,7 +20,7 @@ UPLOAD_DIR = "uploads"
 @router.post("/upload")
 async def upload_document(
     file: UploadFile = File(...),
-    title: str = "",
+    title: str = Form(""),
     session: AsyncSession = Depends(get_db),
 ):
     """上传本地文档触发入库。"""
