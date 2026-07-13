@@ -69,6 +69,39 @@ async def list_documents(session: AsyncSession) -> list[dict]:
     ]
 
 
+async def delete_document(doc_id: str, session: AsyncSession) -> int:
+    """删除文档及其所有分块（PG + Milvus）。"""
+    from app.models.document import DocumentChunk
+
+    # 1. 查所有分块的 milvus_id
+    stmt = select(DocumentChunk.milvus_id).where(DocumentChunk.doc_id == doc_id)
+    result = await session.execute(stmt)
+    milvus_ids = [r[0] for r in result.all()]
+
+    # 2. 从 Milvus 删除向量
+    if milvus_ids:
+        try:
+            from pymilvus import Collection, connections
+            from app.core.config import settings
+            connections.connect(host=settings.milvus_host, port=settings.milvus_port)
+            col = Collection(name=settings.milvus_collection_name)
+            col.delete(expr=f"id in {milvus_ids}")
+            col.flush()
+        except Exception as e:
+            from loguru import logger
+            logger.warning(f"Milvus 删除向量失败: {e}")
+
+    # 3. 删分块
+    from sqlalchemy import delete as sqla_delete
+    chunk_result = await session.execute(sqla_delete(DocumentChunk).where(DocumentChunk.doc_id == doc_id))
+
+    # 4. 删文档
+    await session.execute(sqla_delete(Document).where(Document.id == doc_id))
+    await session.commit()
+
+    return len(milvus_ids)
+
+
 def save_uploaded_file(upload_dir: str, filename: str, content: bytes) -> str:
     """保存上传文件到本地目录。"""
     path = Path(upload_dir)

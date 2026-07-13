@@ -51,10 +51,10 @@ async def feishu_webhook(request: Request, background_tasks: BackgroundTasks):
         return {"challenge": challenge}
 
     # 签名校验（仅非加密事件需要；加密模式下飞书不发送签名头）
-    if settings.feishu_encrypt_key and "encrypt" not in raw_data:
-        # 飞书签名：加密事件用 encrypt_key，非加密事件用 verification_token
+    if (settings.feishu_encrypt_key or settings.feishu_verification_token) and "encrypt" not in raw_data:
+        # 飞书签名：先尝试 encrypt_key，失败且配置了 verification_token 时再尝试
         ok = verify_feishu_signature(request, body, use_encrypt_key=True)
-        if not ok:
+        if not ok and settings.feishu_verification_token:
             ok = verify_feishu_signature(request, body, use_encrypt_key=False)
         if not ok:
             logger.warning("飞书回调签名校验失败")
@@ -87,47 +87,72 @@ async def _handle_message_stream(data: dict) -> None:
         content = json.loads(content_str) if isinstance(content_str, str) else content_str
         text = content.get("text", "")
 
-        # 解析 @提及
+        # 解析 @提及 —— 兼容 @_user_<id> 和 @_user_N 两种格式
+        text = re.sub(r"@_user_\S+\s*", "", text).strip()
+        # 兼容按名称 @ 的格式: @机器人名
         mentions = event.get("message", {}).get("mentions", [])
         if mentions:
             for mention in mentions:
-                text = text.replace(f"@_user_{mention.get('id', '_')}", "").strip()
-                text = text.replace(mention.get("name", ""), "").strip()
+                name = mention.get("name", "")
+                if name:
+                    text = text.replace(f"@{name}", "").strip()
 
         sender_id = event.get("sender", {}).get("sender_id", {}).get("open_id", "")
         sender_name = "用户"
+        logger.info(f"飞书消息: open_id={sender_id}, chat_id={chat_id}, text={text[:80]}")
 
         if not text:
             await _send_text_reply(chat_id, "请发送文字问题，我来帮您解答。")
             return
 
-        # 菜单关键词 —— 发送订单报表交互卡片
-        _menu_keywords = {"菜单", "订单报表", "报表", "日报", "周报", "月报"}
-        if text.strip() in _menu_keywords:
+        # 清空对话指令 —— 在意图分类之前拦截，避免 LLM 调用
+        if text.strip() == "###清空对话":
+            db_gen = None
+            try:
+                from app.api.deps import get_db
+                from app.services.chat_service import reset_user_session
+
+                db_gen = get_db()
+                db_session = await db_gen.__anext__()
+                await reset_user_session(sender_id, sender_name, "feishu", db_session)
+                await _send_text_reply(chat_id, "对话历史已清空，你可以开始新的提问。")
+                logger.info(f"用户 {sender_id} 清空了对话历史")
+            except Exception as e:
+                logger.error(f"清空对话失败: {e}")
+                await _send_text_reply(chat_id, "清空对话时出现异常，请稍后重试。")
+            finally:
+                if db_gen is not None:
+                    try:
+                        await db_gen.aclose()
+                    except Exception:
+                        pass
+            return
+
+        # Agent 意图路由（LLM 分类 + 快速通道 fallback）
+        from app.agent.classifier import classify_intent
+        from app.api.deps import get_deepseek_client
+
+        deepseek = get_deepseek_client()
+        intent = await classify_intent(text, deepseek)
+        logger.info(f"Agent 分类: text={text[:50]}... intent={intent}")
+
+        if intent == "menu":
             await _send_menu_card(chat_id)
             return
-
-        # 数据库查询路由
-        # "##" → 导出飞书多维表格    "#" → 卡片内联表格预览
-        BITABLE_QUERY_PREFIX = "##"
-        DB_QUERY_PREFIX = "#"
-
-        if text.startswith(BITABLE_QUERY_PREFIX):
-            real_question = text[len(BITABLE_QUERY_PREFIX):].lstrip("：: ").strip()
-            if real_question:
-                await _handle_nl2sql_bitable(chat_id, real_question, sender_id, sender_name)
-            else:
-                await _send_text_reply(chat_id, "请在 ## 后输入你要查询的问题")
+        if intent == "report_export":
+            real_question = text[2:].lstrip("：: ").strip() if text.startswith("##") else text
+            await _handle_nl2sql_bitable(chat_id, real_question, sender_id, sender_name)
             return
-        elif text.startswith(DB_QUERY_PREFIX):
-            real_question = text[len(DB_QUERY_PREFIX):].lstrip("：: ").strip()
-            if real_question:
-                await _handle_nl2sql_stream(chat_id, real_question, sender_id, sender_name)
-            else:
-                await _send_text_reply(chat_id, "请在 # 后输入你要查询的问题")
+        if intent == "data_query":
+            real_question = text[1:].lstrip("：: ").strip() if text.startswith("#") else text
+            await _handle_nl2sql_stream(chat_id, real_question, sender_id, sender_name)
             return
+        if intent == "chat":
+            await _handle_chat_reply(chat_id, text, deepseek, sender_id, sender_name)
+            return
+        # knowledge_qa → 继续下方的 RAG 流式处理
 
-        logger.info(f"飞书消息: user={sender_name}({sender_id}), text={text[:100]}")
+        logger.info(f"飞书消息: user={sender_name}({sender_id}), chat_id={chat_id}, text={text[:100]}")
 
         # 1. 发送初始卡片并启动思考动画
         message_id = await _send_stream_card(chat_id, "小智正在思考")
@@ -275,6 +300,7 @@ def _get_report_question(report_type: str) -> tuple[str, str]:
             "查询字段：order_id、order_date、shops.shop_name、shops.platform、"
             "customers.name、products.product_name、quantity、unit_price、total_amount、"
             "orders.status、orders.channel，"
+            "排除 status 为 cancelled 和 refunded 的订单，"
             "按 order_date 降序排列"
         )
     elif report_type == "weekly":
@@ -308,6 +334,21 @@ def _get_report_question(report_type: str) -> tuple[str, str]:
     return question, label
 
 
+def _get_low_stock_question() -> tuple[str, str]:
+    """生成低库存预警查询问题。"""
+    label = "低库存预警"
+    question = (
+        "查询所有库存低于预警阈值的商品，"
+        "需要关联 products 和 shops 表，"
+        "查询字段：shops.shop_name、shops.platform、products.product_name、"
+        "products.stock、products.alert_threshold，"
+        "条件：products.stock < products.alert_threshold "
+        "且 products.alert_threshold 不为空，"
+        "按 products.stock 升序排列"
+    )
+    return question, label
+
+
 async def _send_menu_card(chat_id: str) -> None:
     """发送订单报表菜单卡片（含 3 个回调按钮）。"""
     token = await _get_tenant_access_token()
@@ -318,7 +359,7 @@ async def _send_menu_card(chat_id: str) -> None:
     card_content = {
         "config": {"wide_screen_mode": True},
         "header": {
-            "title": {"tag": "plain_text", "content": "订单报表生成"},
+            "title": {"tag": "plain_text", "content": "快捷指令菜单"},
             "template": "blue",
         },
         "elements": [
@@ -345,8 +386,14 @@ async def _send_menu_card(chat_id: str) -> None:
                     {
                         "tag": "button",
                         "text": {"tag": "plain_text", "content": "  订单月报  "},
-                        "type": "default",
+                        "type": "primary",
                         "value": json.dumps({"action": "order_report", "type": "monthly"}),
+                    },
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "  低库存预警  "},
+                        "type": "danger",
+                        "value": json.dumps({"action": "stock_alert"}),
                     },
                 ],
             },
@@ -382,236 +429,13 @@ async def _send_menu_card(chat_id: str) -> None:
         logger.info(f"菜单卡片已发送至 chat_id={chat_id}")
 
 
-async def _handle_nl2sql_bitable(
-    chat_id: str, question: str, sender_id: str, sender_name: str
-) -> None:
-    """NL2SQL + 多维表格导出 —— "##" 前缀触发。"""
+async def _handle_report_query(chat_id: str, question: str, label: str, sender_id: str = "", sender_name: str = "") -> None:
+    """NL2SQL 查询 + 多维表格导出 —— 共享流程，被 ## 前缀和卡片回调共用。"""
     db_gen = None
     db_session = None
 
     try:
         # 1. 发送初始卡片并启动动画
-        message_id = await _send_stream_card(chat_id, "小智正在查询数据库并生成多维表格")
-        if not message_id:
-            await _send_text_reply(chat_id, "抱歉，服务暂时不可用，请稍后重试。")
-            return
-        anim_task = asyncio.create_task(
-            _animate_dots(chat_id, message_id, "小智正在查询数据库并生成多维表格")
-        )
-
-        try:
-            from app.api.deps import get_db, get_deepseek_client, get_siliconflow_client
-
-            db_gen = get_db()
-            db_session = await db_gen.__anext__()
-
-            deepseek = get_deepseek_client()
-            embed_client, _ = get_siliconflow_client()
-
-            from app.rag.nl2sql import nl2sql_query
-
-            result = await nl2sql_query(
-                question=question,
-                embed_client=embed_client,
-                llm_client=deepseek,
-                db_session=db_session,
-            )
-        finally:
-            anim_task.cancel()
-            try:
-                await anim_task
-            except asyncio.CancelledError:
-                pass
-
-        # 2. 查询失败
-        if not result["success"]:
-            error_msg = result.get("error", "未知错误")
-            logger.error(f"NL2SQL bitable 查询失败: {error_msg}")
-            await _update_card_msg(
-                message_id,
-                text=f"查询数据库时出了问题：{error_msg[:200]}",
-                version=1,
-            )
-            return
-
-        columns = result.get("columns", [])
-        rows = result.get("rows", [])
-        row_count = result.get("row_count", 0)
-        answer = result.get("answer", "查询完成")
-
-        if not columns or not rows:
-            await _update_card_msg(
-                message_id,
-                text=f"{answer}\n\n查询结果为空，无需生成多维表格。",
-                version=1,
-            )
-            return
-
-        # 3. 生成多维表格（第二阶段动画）
-        await _update_card_msg(message_id, text="小智正在生成多维表格", version=1)
-        anim_task2 = asyncio.create_task(
-            _animate_dots(chat_id, message_id, "小智正在生成多维表格")
-        )
-
-        try:
-            from app.services.bitable_service import create_bitable_from_query
-            from app.core.config import settings
-
-            token = await _get_tenant_access_token()
-            http_client = await _get_card_client()
-
-            bitable_result = await create_bitable_from_query(
-                question=question,
-                columns=columns,
-                rows=rows,
-                row_count=row_count,
-                token=token,
-                client=http_client,
-                max_rows=settings.bitable_max_rows,
-                batch_size=settings.bitable_batch_size,
-                base_name_prefix=settings.bitable_base_name_prefix,
-            )
-        finally:
-            anim_task2.cancel()
-            try:
-                await anim_task2
-            except asyncio.CancelledError:
-                pass
-
-        # 4. 发送结果
-        if bitable_result.success:
-            await _send_bitable_result_card(
-                chat_id=chat_id,
-                message_id=message_id,
-                answer=answer,
-                row_count=row_count,
-                actual_count=bitable_result.row_count,
-                base_url=bitable_result.base_url,
-            )
-        else:
-            # 降级：多维表格创建失败，回退到内联表格
-            logger.warning(f"Bitable 创建失败，降级为内联表格: {bitable_result.error}")
-            card_elements = [
-                {
-                    "tag": "markdown",
-                    "content": "多维表格生成失败，以下为内联表格展示：\n\n" + answer,
-                },
-            ]
-            tbl = _build_table_element(columns, rows, max_rows=30, max_cols=10)
-            if tbl:
-                card_elements.append(tbl)
-            ok = await _update_card_msg(message_id, elements=card_elements, version=1)
-            if not ok:
-                fallback_text = answer + _build_result_table(columns, rows, row_count)
-                fallback_text = fallback_text[:2800]
-                ok2 = await _update_card_msg(message_id, text=fallback_text, version=1)
-                if not ok2:
-                    await _send_text_reply(chat_id, fallback_text[:2000])
-
-    except Exception as e:
-        logger.error(f"NL2SQL bitable 处理异常: {e}", exc_info=True)
-        await _send_text_reply(chat_id, "生成多维表格时发生异常，请稍后重试。")
-
-    finally:
-        if db_gen is not None:
-            try:
-                await db_gen.aclose()
-            except Exception:
-                pass
-
-
-async def _send_bitable_result_card(
-    chat_id: str,
-    message_id: str,
-    answer: str,
-    row_count: int,
-    actual_count: int,
-    base_url: str,
-) -> None:
-    """发送多维表格导出成功的交互卡片（含跳转按钮）。"""
-    truncated = answer[:1000]
-    count_note = ""
-    if actual_count < row_count:
-        count_note = f"（已写入前 {actual_count} 行）"
-
-    summary = f"**查询结果**\n\n{truncated}\n\n共 {row_count} 行数据{count_note}"
-
-    elements = [
-        {"tag": "markdown", "content": summary},
-        {
-            "tag": "action",
-            "actions": [
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "查看多维表格"},
-                    "type": "primary",
-                    "url": base_url,
-                },
-            ],
-        },
-    ]
-
-    ok = await _update_card_msg(message_id, elements=elements, version=1)
-    if not ok:
-        fallback = f"{summary}\n\n点击链接查看：{base_url}"
-        ok2 = await _update_card_msg(message_id, text=fallback[:2800], version=1)
-        if not ok2:
-            await _send_text_reply(chat_id, fallback[:2000])
-
-
-# ── 卡片按钮回调处理 ────────────────────────────────────────
-
-async def _handle_card_action(data: dict) -> None:
-    """处理卡片按钮回调 —— 订单报表生成。"""
-    db_gen = None
-    db_session = None
-
-    try:
-        # 兼容新旧两种回调格式
-        logger.info(f"卡片回调原始数据: {json.dumps(data, ensure_ascii=False)[:800]}")
-
-        event = data.get("event", {})
-        context: dict = {}
-        if event and isinstance(event, dict):
-            # 新版 card.action.trigger: data.event.action.value
-            action = event.get("action", {})
-            context = event.get("context", {}) if isinstance(event.get("context"), dict) else {}
-            chat_id = context.get("open_chat_id", "")
-        else:
-            # 旧版 card.action.trigger_v1: 扁平结构
-            action = data.get("action", {})
-            chat_id = data.get("open_chat_id", "")
-
-        # 防御：飞书部分字段可能是 JSON 字符串而非 dict
-        if isinstance(action, str):
-            action = json.loads(action)
-
-        action_value_str = action.get("value", "{}")
-
-        try:
-            action_value = json.loads(action_value_str) if isinstance(action_value_str, str) else action_value_str
-            # 飞书对 value 可能双重 JSON 编码，解码一次后仍是字符串则需要再解一层
-            if isinstance(action_value, str):
-                action_value = json.loads(action_value)
-        except json.JSONDecodeError:
-            logger.warning(f"无法解析卡片 action value: {action_value_str!r}")
-            return
-
-        action_type = action_value.get("type", "")
-
-        if not chat_id:
-            logger.warning("卡片回调缺少 open_chat_id")
-            return
-
-        # 映射到 NL2SQL 问题
-        question, label = _get_report_question(action_type)
-        if not question:
-            logger.warning(f"未知的报表类型: {action_type}")
-            return
-
-        logger.info(f"卡片回调: 用户请求{label}, chat_id={chat_id}")
-
-        # 1. 发送初始卡片 + 动画
         message_id = await _send_stream_card(chat_id, f"小智正在查询数据库并生成{label}")
         if not message_id:
             await _send_text_reply(chat_id, "抱歉，服务暂时不可用，请稍后重试。")
@@ -622,9 +446,25 @@ async def _handle_card_action(data: dict) -> None:
 
         try:
             from app.api.deps import get_db, get_deepseek_client, get_siliconflow_client
+            from app.services.chat_service import get_or_create_session, get_history, save_messages
 
             db_gen = get_db()
             db_session = await db_gen.__anext__()
+
+            # 获取对话历史（多轮上下文）
+            history = []
+            sess = None
+            if sender_id:
+                try:
+                    sess = await get_or_create_session(
+                        user_id=sender_id,
+                        user_name=sender_name,
+                        source="feishu",
+                        session=db_session,
+                    )
+                    history = await get_history(sess.id, db_session)
+                except Exception as e:
+                    logger.error(f"Report 获取历史失败: {e}")
 
             deepseek = get_deepseek_client()
             embed_client, _ = get_siliconflow_client()
@@ -636,6 +476,7 @@ async def _handle_card_action(data: dict) -> None:
                 embed_client=embed_client,
                 llm_client=deepseek,
                 db_session=db_session,
+                history=history,
             )
         finally:
             anim_task.cancel()
@@ -647,7 +488,7 @@ async def _handle_card_action(data: dict) -> None:
         # 2. 查询失败
         if not result["success"]:
             error_msg = result.get("error", "未知错误")
-            logger.error(f"NL2SQL 报表查询失败: {error_msg}")
+            logger.error(f"NL2SQL 查询失败: {error_msg}")
             await _update_card_msg(
                 message_id,
                 text=f"生成{label}时查询数据库失败：{error_msg[:200]}",
@@ -659,6 +500,13 @@ async def _handle_card_action(data: dict) -> None:
         rows = result.get("rows", [])
         row_count = result.get("row_count", 0)
         answer = result.get("answer", "查询完成")
+
+        # 保存问答记录（多轮上下文）
+        if sess:
+            try:
+                await save_messages(sess.id, question, answer, [], db_session)
+            except Exception as e:
+                logger.error(f"Report 保存消息失败: {e}")
 
         if not columns or not rows:
             await _update_card_msg(
@@ -710,7 +558,7 @@ async def _handle_card_action(data: dict) -> None:
             )
         else:
             # 降级：多维表格创建失败，回退到内联表格
-            logger.warning(f"Bitable 报表创建失败，降级为内联表格: {bitable_result.error}")
+            logger.warning(f"Bitable 创建失败，降级为内联表格: {bitable_result.error}")
             card_elements = [
                 {
                     "tag": "markdown",
@@ -729,7 +577,7 @@ async def _handle_card_action(data: dict) -> None:
                     await _send_text_reply(chat_id, fallback_text[:2000])
 
     except Exception as e:
-        logger.error(f"卡片回调处理异常: {e}", exc_info=True)
+        logger.error(f"报表查询处理异常: {e}", exc_info=True)
         await _send_text_reply(chat_id, "生成报表时发生异常，请稍后重试。")
 
     finally:
@@ -740,9 +588,178 @@ async def _handle_card_action(data: dict) -> None:
                 pass
 
 
-async def _handle_nl2sql_stream(
-    chat_id: str, question: str, sender_id: str, sender_name: str
+async def _handle_nl2sql_bitable(chat_id: str, question: str, sender_id: str = "", sender_name: str = "") -> None:
+    """NL2SQL + 多维表格导出 —— Agent 路由 report_export 意图触发。"""
+    await _handle_report_query(chat_id, question, "多维表格", sender_id, sender_name)
+
+
+async def _handle_chat_reply(chat_id: str, text: str, deepseek, sender_id: str = "", sender_name: str = "") -> None:
+    """闲聊回复 —— Agent 路由 chat 意图触发，不使用 RAG 检索。"""
+    from app.llm.base import ChatMessage
+
+    db_gen = None
+    try:
+        # 获取对话历史
+        history = []
+        sess = None
+        if sender_id:
+            from app.api.deps import get_db
+            from app.services.chat_service import get_or_create_session, get_history
+
+            db_gen = get_db()
+            db_session = await db_gen.__anext__()
+            try:
+                sess = await get_or_create_session(sender_id, sender_name, "feishu", db_session)
+                history = await get_history(sess.id, db_session)
+            except Exception as e:
+                logger.error(f"Chat 获取历史失败: {e}")
+
+        messages = [
+            ChatMessage(
+                role="system",
+                content=(
+                    "你是小智，一个电商运营知识助手。请友好、简洁地回复用户的问候或闲聊。"
+                    "如果用户告诉你他们的名字，请记住并在对话中使用。"
+                    "可以简要介绍自己：可以帮用户查询运营知识（SOP流程、活动策划、数据分析等）"
+                    "和数据库（销售数据、报表导出等），邀请用户直接提问。"
+                    "回复控制在 100 字以内。"
+                ),
+            ),
+        ]
+        # 注入历史
+        for h in history:
+            messages.append(h)
+        messages.append(ChatMessage(role="user", content=text))
+
+        resp = await deepseek.chat(messages, temperature=0.0, max_tokens=256)
+        answer = resp.content.strip()
+
+        # 保存问答记录
+        if sess and db_session:
+            try:
+                from app.services.chat_service import save_messages
+                await save_messages(sess.id, text, answer, [], db_session)
+            except Exception as e:
+                logger.error(f"Chat 保存消息失败: {e}")
+
+    except Exception as e:
+        logger.warning(f"闲聊回复生成失败: {e}")
+        answer = "你好！我是小智，你的电商运营助手，有什么可以帮你的吗？"
+    finally:
+        if db_gen is not None:
+            try:
+                await db_gen.aclose()
+            except Exception:
+                pass
+
+    await _send_text_reply(chat_id, answer)
+
+
+async def _send_bitable_result_card(
+    chat_id: str,
+    message_id: str,
+    answer: str,
+    row_count: int,
+    actual_count: int,
+    base_url: str,
 ) -> None:
+    """发送多维表格导出成功的交互卡片（含跳转按钮）。"""
+    truncated = answer[:1000]
+    count_note = ""
+    if actual_count < row_count:
+        count_note = f"（已写入前 {actual_count} 行）"
+
+    summary = f"**查询结果**\n\n{truncated}\n\n共 {row_count} 行数据{count_note}"
+
+    elements = [
+        {"tag": "markdown", "content": summary},
+        {
+            "tag": "action",
+            "actions": [
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "查看多维表格"},
+                    "type": "primary",
+                    "url": base_url,
+                },
+            ],
+        },
+    ]
+
+    ok = await _update_card_msg(message_id, elements=elements, version=1)
+    if not ok:
+        fallback = f"{summary}\n\n点击链接查看：{base_url}"
+        ok2 = await _update_card_msg(message_id, text=fallback[:2800], version=1)
+        if not ok2:
+            await _send_text_reply(chat_id, fallback[:2000])
+
+
+# ── 卡片按钮回调处理 ────────────────────────────────────────
+
+async def _handle_card_action(data: dict) -> None:
+    """处理卡片按钮回调 —— 订单报表生成。"""
+    chat_id = ""
+    try:
+        # 兼容新旧两种回调格式
+        logger.info(f"卡片回调原始数据: {json.dumps(data, ensure_ascii=False)[:800]}")
+
+        event = data.get("event", {})
+        context: dict = {}
+        if event and isinstance(event, dict):
+            # 新版 card.action.trigger: data.event.action.value
+            action = event.get("action", {})
+            context = event.get("context", {}) if isinstance(event.get("context"), dict) else {}
+            chat_id = context.get("open_chat_id", "")
+        else:
+            # 旧版 card.action.trigger_v1: 扁平结构
+            action = data.get("action", {})
+            chat_id = data.get("open_chat_id", "")
+
+        # 防御：飞书部分字段可能是 JSON 字符串而非 dict
+        if isinstance(action, str):
+            action = json.loads(action)
+
+        action_value_str = action.get("value", "{}")
+
+        try:
+            action_value = json.loads(action_value_str) if isinstance(action_value_str, str) else action_value_str
+            # 飞书对 value 可能双重 JSON 编码，解码一次后仍是字符串则需要再解一层
+            if isinstance(action_value, str):
+                action_value = json.loads(action_value)
+        except json.JSONDecodeError:
+            logger.warning(f"无法解析卡片 action value: {action_value_str!r}")
+            return
+
+        action_type = action_value.get("type", "")
+
+        if not chat_id:
+            logger.warning("卡片回调缺少 open_chat_id")
+            return
+
+        # 低库存预警 —— 独立路径
+        if action_type == "stock_alert":
+            question, label = _get_low_stock_question()
+            logger.info(f"卡片回调: 用户请求{label}, chat_id={chat_id}")
+            await _handle_report_query(chat_id, question, label)
+            return
+
+        # 映射到 NL2SQL 问题（订单报表）
+        question, label = _get_report_question(action_type)
+        if not question:
+            logger.warning(f"未知的报表类型: {action_type}")
+            return
+
+        logger.info(f"卡片回调: 用户请求{label}, chat_id={chat_id}")
+
+        await _handle_report_query(chat_id, question, label)
+
+    except Exception as e:
+        logger.error(f"卡片回调处理异常: {e}", exc_info=True)
+        if chat_id:
+            await _send_text_reply(chat_id, "生成报表时发生异常，请稍后重试。")
+
+
+async def _handle_nl2sql_stream(chat_id: str, question: str, sender_id: str = "", sender_name: str = "") -> None:
     """NL2SQL 流式处理 —— 自然语言查询数据库。"""
     db_gen = None
     db_session = None
@@ -756,16 +773,32 @@ async def _handle_nl2sql_stream(
         anim_task = asyncio.create_task(_animate_dots(chat_id, message_id, "小智正在查询数据库"))
 
         try:
-            # 2. 获取数据库会话和客户端
+            # 2. 获取数据库会话、对话历史和客户端
             from app.api.deps import get_db, get_deepseek_client, get_siliconflow_client
+            from app.services.chat_service import get_or_create_session, get_history, save_messages
 
             db_gen = get_db()
             db_session = await db_gen.__anext__()
 
+            # 获取对话历史（多轮上下文）
+            history = []
+            sess = None
+            if sender_id:
+                try:
+                    sess = await get_or_create_session(
+                        user_id=sender_id,
+                        user_name=sender_name,
+                        source="feishu",
+                        session=db_session,
+                    )
+                    history = await get_history(sess.id, db_session)
+                except Exception as e:
+                    logger.error(f"NL2SQL 获取历史失败: {e}")
+
             deepseek = get_deepseek_client()
             embed_client, _ = get_siliconflow_client()
 
-            # 3. 执行 NL2SQL
+            # 3. 执行 NL2SQL（最多重试一次，应对 LLM 随机生成失败）
             from app.rag.nl2sql import nl2sql_query
 
             result = await nl2sql_query(
@@ -773,7 +806,18 @@ async def _handle_nl2sql_stream(
                 embed_client=embed_client,
                 llm_client=deepseek,
                 db_session=db_session,
+                history=history,
             )
+            # 首次失败时重试一次（LLM 采样不同可能就成功了）
+            if not result["success"]:
+                logger.warning(f"NL2SQL 首次失败: {result['error']}，重试一次...")
+                result = await nl2sql_query(
+                    question=question,
+                    embed_client=embed_client,
+                    llm_client=deepseek,
+                    db_session=db_session,
+                    history=history,
+                )
         finally:
             anim_task.cancel()
             try:
@@ -787,6 +831,13 @@ async def _handle_nl2sql_stream(
             rows = result.get("rows", [])
             columns = result.get("columns", [])
             row_count = result.get("row_count", 0)
+
+            # 保存问答记录（多轮上下文）
+            if sess:
+                try:
+                    await save_messages(sess.id, question, answer, [], db_session)
+                except Exception as e:
+                    logger.error(f"NL2SQL 保存消息失败: {e}")
 
             # 卡片元素：摘要 + 数据表格
             card_elements = [
@@ -810,8 +861,11 @@ async def _handle_nl2sql_stream(
                     await _send_text_reply(chat_id, fallback_text[:2000])
         else:
             error_msg = result.get('error', '')
-            logger.error(f"NL2SQL 查询失败: {error_msg}")
-            await _update_card_msg(message_id, text="抱歉，查询数据库时出了一点问题，你可以换个方式再问一次试试。")
+            logger.error(f"NL2SQL 查询失败（含重试）: {error_msg}")
+            await _update_card_msg(
+                message_id,
+                text=f"抱歉，查询数据库失败了（{error_msg[:200]}），你可以换个方式再问一次试试。",
+            )
 
     except Exception as e:
         logger.error(f"NL2SQL 处理异常: {e}", exc_info=True)
@@ -987,6 +1041,137 @@ def _build_table_element(
     }
 
 
+# ---- Markdown 表格解析 ----
+
+_MD_TABLE_SEP = re.compile(r"^\|[\s\-:]+\|")
+
+
+def _parse_markdown_tables(text: str) -> list[dict]:
+    """将包含 markdown 表格的文本解析为 text/table 混合段列表。
+
+    Returns:
+        [{"type": "markdown", "content": "..."},
+         {"type": "table", "columns": [...], "rows": [[...], ...]}]
+    """
+    lines = text.split("\n")
+    segments = []
+    buf = []
+    i = 0
+
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        # 检测表格头行（以 | 开头和结尾，不含 ---）
+        if stripped.startswith("|") and stripped.endswith("|") and "---" not in stripped:
+            if i + 1 < len(lines):
+                sep = lines[i + 1].strip()
+                if _MD_TABLE_SEP.match(sep):
+                    # 确认是表格，先保存之前积累的文本段
+                    if buf:
+                        content = "\n".join(buf).strip()
+                        if content:
+                            segments.append({"type": "markdown", "content": content})
+                        buf = []
+
+                    # 解析表头
+                    headers = [c.strip() for c in stripped.split("|")[1:-1]]
+
+                    # 解析数据行
+                    rows = []
+                    j = i + 2
+                    while j < len(lines):
+                        data_line = lines[j].strip()
+                        if data_line.startswith("|") and data_line.endswith("|"):
+                            cells = [c.strip() for c in data_line.split("|")[1:-1]]
+                            rows.append(cells)
+                            j += 1
+                        else:
+                            break
+
+                    segments.append({"type": "table", "columns": headers, "rows": rows})
+                    i = j
+                    continue
+
+        buf.append(line)
+        i += 1
+
+    # 保存剩余的文本段
+    if buf:
+        content = "\n".join(buf).strip()
+        if content:
+            segments.append({"type": "markdown", "content": content})
+
+    if not segments:
+        segments.append({"type": "markdown", "content": text})
+
+    return segments
+
+
+def _table_segment_to_element(columns: list[str], rows: list[list[str]]) -> dict:
+    """将解析出的表格段转为飞书卡片 table 元素。"""
+    # 生成唯一的列标识名
+    col_names = []
+    seen = {}
+    for i, c in enumerate(columns):
+        safe = re.sub(r"[^a-zA-Z0-9一-鿿]", "_", c).strip("_") or f"col_{i}"
+        if safe not in seen:
+            seen[safe] = 0
+            col_names.append(safe)
+        else:
+            seen[safe] += 1
+            col_names.append(f"{safe}_{seen[safe]}")
+
+    # 推断列类型
+    col_defs = []
+    col_types = []
+    for i, (name, display) in enumerate(zip(col_names, columns)):
+        data_type = "text"
+        if rows and i < len(rows[0]):
+            sample = rows[0][i]
+            try:
+                float(sample)
+                data_type = "number"
+            except (ValueError, TypeError):
+                pass
+        col_defs.append({"name": name, "display_name": display, "data_type": data_type})
+        col_types.append(data_type)
+
+    # 构建行数据（对象数组格式）
+    table_rows = []
+    for r in rows:
+        row_obj = {}
+        for j, (name, dtype) in enumerate(zip(col_names, col_types)):
+            if j < len(r):
+                val = r[j]
+                if val in ("", "-", "—"):
+                    row_obj[name] = "-"
+                elif dtype == "number":
+                    try:
+                        row_obj[name] = float(val)
+                    except (ValueError, TypeError):
+                        row_obj[name] = val
+                else:
+                    row_obj[name] = val
+            else:
+                row_obj[name] = "-"
+        table_rows.append(row_obj)
+
+    return {"tag": "table", "columns": col_defs, "rows": table_rows, "row_height": "low"}
+
+
+def _build_elements_from_answer(text: str) -> list[dict]:
+    """将含表格的回答文本转换为飞书卡片元素列表（markdown + table 混合）。"""
+    segments = _parse_markdown_tables(text)
+    elements = []
+    for seg in segments:
+        if seg["type"] == "markdown":
+            if seg["content"]:
+                elements.append({"tag": "markdown", "content": seg["content"]})
+        elif seg["type"] == "table":
+            elements.append(_table_segment_to_element(seg["columns"], seg["rows"]))
+    return elements
+
+
 # ---- 发消息/卡片 ----
 
 async def _send_text_reply(chat_id: str, text: str) -> None:
@@ -1039,8 +1224,10 @@ async def _update_stream_card_final(
             for title in unique_refs:
                 ref_lines += f"\n- {title}"
 
-    content = f"{clean_answer[:2800]}{ref_lines}"
-    await _update_card_msg(message_id, content, version=version)
+    full_text = f"{clean_answer[:2800]}{ref_lines}"
+    # 如果含 markdown 表格，自动转为飞书内嵌 table 元素
+    elements = _build_elements_from_answer(full_text)
+    await _update_card_msg(message_id, elements=elements, version=version)
 
 
 async def _send_card_msg(chat_id: str, text: str) -> str:
@@ -1079,6 +1266,11 @@ async def _update_card_msg(
         if version < latest:
             return True  # 被更新的版本覆盖，不算失败
         _card_version[message_id] = version
+        # 防止内存泄漏：超过 500 条时保留最新的 250 条
+        if len(_card_version) > 500:
+            excess = len(_card_version) - 250
+            for key in list(_card_version)[:excess]:
+                del _card_version[key]
 
     if elements is None:
         elements = [{"tag": "markdown", "content": text}]
@@ -1100,18 +1292,26 @@ async def _update_card_msg(
 
 async def _animate_dots(chat_id: str, message_id: str, base_text: str) -> None:
     """更新卡片文字的动态省略号动画，让用户感知思考在进行中。"""
+    pending_tasks: list[asyncio.Task] = []
     try:
         frames = [1, 2, 3, 4, 5]  # 点的数量
         i = 0
         while True:
             dots = "." * frames[i % len(frames)]
-            # 发射后不管，不等待 HTTP 响应，保证动画节奏稳定 0.5s
-            asyncio.create_task(_update_card_msg(message_id, f"{base_text}{dots}"))
+            task = asyncio.create_task(_update_card_msg(message_id, f"{base_text}{dots}"))
+            pending_tasks.append(task)
+            # 清理已完成的任务，避免列表无限增长
+            pending_tasks = [t for t in pending_tasks if not t.done()]
             i += 1
             await asyncio.sleep(0.5)
     except asyncio.CancelledError:
-        # 动画被取消，正常退出
-        pass
+        # 取消所有未完成的 HTTP 请求，防止覆盖最终答案卡片
+        for t in pending_tasks:
+            if not t.done():
+                t.cancel()
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+        raise
 
 
 # 不再使用硬编码欢迎文本，改为动态生成
@@ -1227,7 +1427,7 @@ async def _generate_dynamic_welcome() -> str:
     messages = [ChatMessage(role="user", content=prompt)]
 
     try:
-        resp = await deepseek.chat(messages, temperature=0.3, max_tokens=512)
+        resp = await deepseek.chat(messages, temperature=0.0, max_tokens=512)
         welcome_text = resp.content.strip()
         # 缓存 1 小时
         _welcome_cache[cache_key] = (now + 3600, welcome_text)

@@ -55,6 +55,25 @@ async def get_or_create_session(
     return s
 
 
+async def reset_user_session(
+    user_id: str,
+    user_name: str,
+    source: str,
+    session: AsyncSession,
+) -> ChatSession:
+    """强制创建新会话，清空历史上下文（旧消息保留在 DB 中但不再被读取）。"""
+    s = ChatSession(
+        id=str(uuid.uuid4()),
+        user_id=user_id,
+        user_name=user_name,
+        source=source,
+    )
+    session.add(s)
+    await session.commit()
+    await session.refresh(s)
+    return s
+
+
 async def save_messages(
     session_id: str,
     question: str,

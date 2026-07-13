@@ -1,4 +1,5 @@
 """应用配置 —— 全部从环境变量读取，缺失即启动报错，禁止兜底。"""
+from pydantic import Field
 from pydantic_settings import BaseSettings
 
 
@@ -50,6 +51,17 @@ class Settings(BaseSettings):
     bitable_max_rows: int = 5000
     bitable_batch_size: int = 500
     bitable_base_name_prefix: str = "小智数据查询"
+
+    # 库存预警
+    stock_alert_cooldown_hours: int = 24
+    stock_alert_feishu_chat_ids: str = ""
+    stock_alert_feishu_user_ids: str = ""
+    stock_alert_check_interval_minutes: int = 30
+
+    # 后台管理
+    admin_username: str = Field(min_length=1)
+    admin_password: str = Field(min_length=1)
+    admin_secret_key: str = Field(min_length=1)
 
     # RAG 参数
     chunk_size: int = 500

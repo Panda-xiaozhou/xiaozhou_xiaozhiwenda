@@ -29,6 +29,9 @@ LEVELS = {"vip": 0.05, "gold": 0.12, "silver": 0.25, "normal": 0.58}
 ORDER_STATUSES = {"paid": 0.30, "shipped": 0.25, "done": 0.35, "refunded": 0.07, "cancelled": 0.03}
 CAMPAIGN_TYPES = ["coupon", "flash_sale", "seeding", "live", "kol"]
 
+# 各品类默认预警阈值
+CATEGORY_ALERT_THRESHOLD = {"服装": 20, "食品": 20, "数码": 15, "家居": 15, "美妆": 10}
+
 TODAY = date.today()
 DAYS_AGO_90 = TODAY - timedelta(days=89)
 
@@ -103,16 +106,38 @@ async def main():
                 price = round(random.uniform(9.9, 999.0), 2)
                 cost = round(price * random.uniform(0.3, 0.65), 2)
                 stock = random.randint(0, 2000)
+                alert_threshold = CATEGORY_ALERT_THRESHOLD.get(cat, 20)
                 pid = f"prod_{pid_counter:03d}"
                 products.append(Product(
                     product_id=pid, shop_id=s[0], product_name=n,
                     category=cat, price=price, cost=cost, stock=stock,
+                    alert_threshold=alert_threshold,
                     sku=f"SKU-{pid}", status="on_sale" if stock > 0 else "off_sale"
                 ))
                 pid_counter += 1
         session.add_all(products)
         await session.flush()
-        print(f"✓ 商品 {len(products)} 条")
+
+        # 追加低库存演示商品，方便测试预警功能
+        demo_low_stock = [
+            ("prod_low_001", "shop_001", "韩版宽松T恤（演示）", "服装", 3, 20),
+            ("prod_low_002", "shop_001", "真丝连衣裙（演示）", "服装", 5, 20),
+            ("prod_low_003", "shop_002", "无线降噪耳机（演示）", "数码", 2, 15),
+            ("prod_low_004", "shop_003", "保湿精华液（演示）", "美妆", 1, 10),
+            ("prod_low_005", "shop_004", "坚果礼盒（演示）", "食品", 4, 20),
+            ("prod_low_006", "shop_005", "记忆棉枕头（演示）", "家居", 6, 15),
+        ]
+        for pid, sid, name, cat, stock, threshold in demo_low_stock:
+            price = round(random.uniform(19.9, 499.0), 2)
+            cost = round(price * random.uniform(0.3, 0.6), 2)
+            session.add(Product(
+                product_id=pid, shop_id=sid, product_name=name,
+                category=cat, price=price, cost=cost, stock=stock,
+                alert_threshold=threshold,
+                sku=f"SKU-{pid}", status="on_sale",
+            ))
+        await session.flush()
+        print(f"✓ 商品 {len(products)} 条 + {len(demo_low_stock)} 条低库存演示")
 
         # ── 客户 ──
         customers = []
@@ -233,13 +258,13 @@ async def main():
     await engine.dispose()
     print("\n===== Mock 数据写入完成 =====")
     print(f"shops: {len(shops)}")
-    print(f"products: {len(products)}")
+    print(f"products: {len(products)} + {len(demo_low_stock)} 低库存演示")
     print(f"customers: {len(customers)}")
     print(f"orders: {len(orders)}")
     print(f"daily_sales: {len(daily_sales)}")
     print(f"marketing_campaigns: {len(campaigns)}")
     print(f"inventory_logs: {len(logs)}")
-    print(f"总计: {len(shops)+len(products)+len(customers)+len(orders)+len(daily_sales)+len(campaigns)+len(logs)} 条记录")
+    print(f"总计: {len(shops)+len(products)+len(demo_low_stock)+len(customers)+len(orders)+len(daily_sales)+len(campaigns)+len(logs)} 条记录")
 
 
 if __name__ == "__main__":

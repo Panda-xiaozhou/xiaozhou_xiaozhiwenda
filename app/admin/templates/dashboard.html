@@ -1,0 +1,109 @@
+{% extends "base.html" %}
+{% block title %}看板 - 小智后台{% endblock %}
+{% block content %}
+<h1 class="page-title">数据看板</h1>
+
+<div class="stats">
+    <div class="stat-card">
+        <div class="label">店铺数</div>
+        <div class="value">{{ stats.shop_count }}</div>
+    </div>
+    <div class="stat-card">
+        <div class="label">商品数</div>
+        <div class="value">{{ stats.product_count }}</div>
+    </div>
+    <div class="stat-card">
+        <div class="label">今日订单</div>
+        <div class="value">{{ stats.today_order_count }}</div>
+    </div>
+    <div class="stat-card warn">
+        <div class="label">低库存商品</div>
+        <div class="value">{{ stats.low_stock_count }}</div>
+    </div>
+</div>
+
+<div class="charts">
+    <div class="chart-box">
+        <h3>近 7 天销售额</h3>
+        <canvas id="salesChart"></canvas>
+    </div>
+    <div class="chart-box">
+        <h3>订单状态分布</h3>
+        <canvas id="statusChart"></canvas>
+    </div>
+</div>
+
+<div class="panel" style="margin-top: 20px;">
+    <div class="panel-header">最新预警</div>
+    <div class="panel-body">
+        {% if alerts %}
+        <table>
+            <thead><tr>
+                <th>商品</th><th>店铺</th><th>触发库存</th><th>时间</th><th>状态</th>
+            </tr></thead>
+            <tbody>
+            {% for a in alerts %}
+            <tr>
+                <td>{{ a.product_name }}</td>
+                <td>{{ a.shop_name }}</td>
+                <td>{{ a.stock_at_trigger }}</td>
+                <td>{{ a.triggered_at }}</td>
+                <td><span class="tag tag-{{ a.status }}">{{ a.status }}</span></td>
+            </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        {% else %}
+        <p class="empty">暂无预警记录</p>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const weekly = {{ weekly | tojson }};
+const dist = {{ dist | tojson }};
+
+// 销售额折线图
+new Chart(document.getElementById('salesChart'), {
+    type: 'line',
+    data: {
+        labels: weekly.map(d => d.date.slice(5)),
+        datasets: [{
+            data: weekly.map(d => d.amount),
+            borderColor: '#000',
+            backgroundColor: 'rgba(0,0,0,0.03)',
+            fill: true, tension: 0.4, pointRadius: 3,
+            pointBackgroundColor: '#000', pointBorderColor: '#fff',
+            pointBorderWidth: 2, pointHoverRadius: 5
+        }]
+    },
+    options: {
+        responsive: true,
+        plugins: { legend: { display: false } },
+        scales: {
+            x: { ticks: { color: '#9ca3af' }, grid: { color: '#f3f4f6' }, border: { color: '#e5e7eb' } },
+            y: { ticks: { color: '#9ca3af', callback: v => '¥' + v.toLocaleString() }, grid: { color: '#f3f4f6' }, border: { color: '#e5e7eb' } }
+        }
+    }
+});
+
+// 订单状态饼图
+new Chart(document.getElementById('statusChart'), {
+    type: 'doughnut',
+    data: {
+        labels: dist.map(d => d.status),
+        datasets: [{
+            data: dist.map(d => d.count),
+            backgroundColor: ['#111','#374151','#6b7280','#dc2626','#9ca3af'],
+            borderColor: '#fff', borderWidth: 2
+        }]
+    },
+    options: {
+        responsive: true,
+        plugins: { legend: { position: 'bottom', labels: { color: '#6b7280', padding: 18, usePointStyle: true } } }
+    }
+});
+</script>
+{% endblock %}

@@ -9,6 +9,7 @@ from app.rag.ingest.cleaner import clean_text
 from app.rag.ingest.embedder import embed_chunks
 from app.rag.ingest.indexer import index_chunks_to_milvus, save_metadata_to_pg
 from app.rag.ingest.loader_local import compute_content_hash, load_local_file
+from app.core.config import settings
 from app.workers.celery_app import celery_app
 
 
@@ -72,6 +73,59 @@ async def _save_doc_to_pg(doc_info: dict, chunks: list[dict]) -> None:
     sessionmaker = async_sessionmaker(engine)
     async with sessionmaker() as session:
         await save_metadata_to_pg(chunks, doc_info, session)
+
+
+@celery_app.task(bind=True)
+def check_stock_alerts(self) -> dict:
+    """定时扫描低库存商品并发送飞书预警。"""
+    logger.info("开始定时库存预警扫描")
+
+    try:
+        from app.services.stock_alert_service import (
+            resolve_alerts,
+            scan_low_stock_products,
+            send_feishu_alert,
+            send_feishu_recovery,
+            trigger_alerts,
+        )
+
+        async def _run():
+            from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+            engine = create_async_engine(settings.postgres_dsn)
+            try:
+                sessionmaker = async_sessionmaker(engine)
+                async with sessionmaker() as session:
+                    # 1. 检查已恢复的商品并发送恢复通知
+                    resolved = await resolve_alerts(session)
+                    if resolved:
+                        await send_feishu_recovery(resolved, db_session=session)
+
+                    # 2. 扫描低库存商品
+                    products = await scan_low_stock_products(session)
+                    if not products:
+                        logger.info("库存预警扫描完成: 无低库存商品")
+                        return {"status": "ok", "alerts": 0, "resolved": len(resolved)}
+
+                    # 3. 创建/更新预警记录
+                    new_alerts = await trigger_alerts(products, session)
+
+                    # 4. 发送通知
+                    await send_feishu_alert(new_alerts, db_session=session)
+
+                    return {
+                        "status": "ok",
+                        "alerts": len(new_alerts),
+                        "resolved": len(resolved),
+                    }
+            finally:
+                await engine.dispose()
+
+        return _run_async(_run())
+
+    except Exception as e:
+        logger.error(f"库存预警扫描失败: {e}")
+        return {"status": "error", "error": str(e)}
 
 
 async def _mark_doc_error(doc_id: str, error_msg: str) -> None:

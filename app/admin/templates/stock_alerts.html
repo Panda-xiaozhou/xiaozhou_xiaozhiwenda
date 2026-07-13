@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% block title %}预警管理 - 小智后台{% endblock %}
+{% block content %}
+<h1 class="page-title">预警管理</h1>
+
+{% if msg %}<p class="msg-success">{{ msg }}</p>{% endif %}
+
+<!-- 设置面板 -->
+<div class="panel">
+    <div class="panel-header">预警设置</div>
+    <div class="panel-body">
+        <form method="post" action="/admin/stock-alerts/settings">
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px 24px;">
+                <div>
+                    <label style="display:block;font-size:12px;color:#888;margin-bottom:4px;font-weight:500;">冷却时间（小时）</label>
+                    <input type="number" name="stock_alert_cooldown_hours" value="{{ alert_settings.stock_alert_cooldown_hours }}" min="1" max="168" style="width:100%;">
+                    <span style="font-size:11px;color:#bbb;">同一商品在冷却期内不会重复通知</span>
+                </div>
+                <div>
+                    <label style="display:block;font-size:12px;color:#888;margin-bottom:4px;font-weight:500;">扫描间隔（分钟）</label>
+                    <input type="number" name="stock_alert_check_interval_minutes" value="{{ alert_settings.stock_alert_check_interval_minutes }}" min="5" max="1440" style="width:100%;">
+                    <span style="font-size:11px;color:#bbb;">定时扫描库存的频率（需重启 Beat 生效）</span>
+                </div>
+                <div>
+                    <label style="display:block;font-size:12px;color:#888;margin-bottom:4px;font-weight:500;">飞书群聊 ID</label>
+                    <input type="text" name="stock_alert_feishu_chat_ids" value="{{ alert_settings.stock_alert_feishu_chat_ids }}" placeholder="oc_xxx, oc_yyy" style="width:100%;">
+                    <span style="font-size:11px;color:#bbb;">多个 ID 用英文逗号分隔</span>
+                </div>
+                <div>
+                    <label style="display:block;font-size:12px;color:#888;margin-bottom:4px;font-weight:500;">飞书用户 Open ID</label>
+                    <input type="text" name="stock_alert_feishu_user_ids" value="{{ alert_settings.stock_alert_feishu_user_ids }}" placeholder="ou_xxx, ou_yyy" style="width:100%;">
+                    <span style="font-size:11px;color:#bbb;">多个 ID 用英文逗号分隔（ou_ 格式）</span>
+                </div>
+            </div>
+            <div style="margin-top:16px;display:flex;gap:10px;">
+                <button type="submit" class="btn btn-primary">保存设置</button>
+                <button type="button" class="btn" onclick="if(confirm('确定立即执行一次库存扫描？')){this.form.action='/admin/stock-alerts/scan';this.form.submit();}">立即扫描</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- 历史记录 -->
+<div class="panel">
+    <div class="panel-header">预警记录</div>
+    <div class="panel-body" style="padding: 0 0 16px;">
+        <form class="form-row" method="get" style="padding:14px 20px 0;">
+            <select name="status">
+                <option value="">全部</option>
+                <option value="triggered" {% if status == 'triggered' %}selected{% endif %}>触发中</option>
+                <option value="resolved" {% if status == 'resolved' %}selected{% endif %}>已恢复</option>
+            </select>
+            <button type="submit" class="btn btn-sm">筛选</button>
+            {% if status %}<a href="/admin/stock-alerts" class="btn btn-sm">清除</a>{% endif %}
+        </form>
+
+        <table style="margin-top:0;">
+            <thead><tr>
+                <th>商品</th><th>店铺</th><th>触发库存</th>
+                <th>触发时间</th><th>最后通知</th><th>恢复时间</th><th>状态</th>
+            </tr></thead>
+            <tbody>
+            {% for a in items %}
+            <tr>
+                <td>{{ a.product_name }}</td>
+                <td>{{ a.shop_name }}</td>
+                <td>{{ a.stock_at_trigger }}</td>
+                <td>{{ a.triggered_at }}</td>
+                <td>{{ a.last_notified_at }}</td>
+                <td>{{ a.resolved_at or '-' }}</td>
+                <td><span class="tag tag-{{ a.status }}">{{ '触发中' if a.status == 'triggered' else '已恢复' }}</span></td>
+            </tr>
+            {% endfor %}
+            {% if not items %}
+            <tr><td colspan="7" class="empty">暂无预警记录</td></tr>
+            {% endif %}
+            </tbody>
+        </table>
+    </div>
+</div>
+
+{% if total > page_size %}
+<div class="pagination">
+    {% set total_pages = ((total + page_size - 1) // page_size) | int %}
+    {% for p in range(1, total_pages + 1) %}
+    <a href="?page={{ p }}&status={{ status }}" class="{% if p == page %}current{% endif %}">{{ p }}</a>
+    {% endfor %}
+</div>
+{% endif %}
+{% endblock %}

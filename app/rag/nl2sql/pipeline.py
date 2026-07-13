@@ -44,18 +44,37 @@ def _extract_schema_titles(documents: list[dict]) -> list[str]:
     return titles
 
 
+def _format_history_context(history: list) -> str:
+    """将对话历史格式化为 NL2SQL 上下文文本。"""
+    if not history:
+        return ""
+    lines = ["## 对话历史（供参考，了解用户之前问过什么、得到了什么结果）", ""]
+    for msg in history[-6:]:  # 最近 6 条（3 轮对话）
+        role = "用户" if msg.role == "user" else "小智"
+        content = msg.content[:500] if msg.content else ""
+        lines.append(f"{role}：{content}")
+        lines.append("")
+    return "\n".join(lines)
+
+
 async def nl2sql_query(
     question: str,
     embed_client,
     llm_client: BaseLLMClient,
     db_session,
+    history: list | None = None,
 ) -> dict:
     """NLP-to-SQL 完整流程。
+
+    Args:
+        history: 对话历史 list[ChatMessage]，用于多轮上下文理解。
 
     Returns:
         {success, answer, sql, columns, rows, row_count, error}
     """
     result = {"success": False, "answer": "", "sql": "", "columns": [], "rows": [], "row_count": 0, "error": ""}
+
+    history_context = _format_history_context(history or [])
 
     # ── 1. 检索相关 schema ──
     try:
@@ -64,8 +83,8 @@ async def nl2sql_query(
         logger.error(f"NL2SQL schema 检索失败: {e}")
         candidates = []
 
-    # 只保留 schema 文档，按 rerank_score 过滤
-    schema_docs = [c for c in candidates if c.get("doc_title") and c.get("rerank_score", 0) >= 0.3]
+    # 只保留 schema 文档，按 RRF 融合分数过滤
+    schema_docs = [c for c in candidates if c.get("doc_title") and c.get("score", 0) >= 0.3]
     if not schema_docs:
         schema_docs = candidates[:5] if candidates else []
 
@@ -77,6 +96,8 @@ async def nl2sql_query(
     for attempt in range(MAX_RETRY_ROUNDS):
         if attempt == 0:
             prompt = SQL_GEN_PROMPT.format(schema=schema_text, question=question)
+            if history_context:
+                prompt = history_context + "\n---\n\n" + prompt
         else:
             # 修正轮：注入错误信息
             prompt = (
@@ -192,9 +213,11 @@ async def nl2sql_query(
         row_count=len(rows),
         data_rows=data_rows_str,
     )
+    if history_context:
+        summary_prompt = history_context + "\n---\n\n" + summary_prompt
     try:
         messages = [ChatMessage(role="user", content=summary_prompt)]
-        resp = await llm_client.chat(messages, temperature=0.3, max_tokens=1024)
+        resp = await llm_client.chat(messages, temperature=0.0, max_tokens=1024)
         result["answer"] = resp.content.strip()
     except Exception as e:
         result["answer"] = f"查询完成，共 {len(rows)} 条结果。"

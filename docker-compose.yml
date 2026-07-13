@@ -98,6 +98,9 @@ services:
       - MILVUS_HOST=milvus
       - MILVUS_PORT=19530
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - ADMIN_SECRET_KEY=${ADMIN_SECRET_KEY}
+      - ADMIN_USERNAME=${ADMIN_USERNAME}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD}
     volumes:
       - .:/app
       - uploaded_files:/app/uploads
@@ -122,6 +125,26 @@ services:
       - "4040:4040"  # ngrok web 控制台
     depends_on:
       - app
+
+  # Celery Beat —— 定时任务调度器
+  beat:
+    build: .
+    command: celery -A app.workers.celery_app beat --loglevel=info
+    environment:
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}
+      - SILICONFLOW_API_KEY=${SILICONFLOW_API_KEY}
+      - POSTGRES_DSN=postgresql+asyncpg://postgres:postgres@postgres:5432/rag_db
+      - REDIS_URL=redis://redis:6379/0
+      - MILVUS_HOST=milvus
+      - MILVUS_PORT=19530
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    volumes:
+      - .:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
   # Celery Worker
   worker:

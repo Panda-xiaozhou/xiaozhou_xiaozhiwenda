@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}小智后台{% endblock %}</title>
+    <link rel="stylesheet" href="/static/admin/css/style.css">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+    <script src="https://unpkg.com/htmx.org@1.9.11"></script>
+    {% block head %}{% endblock %}
+</head>
+<body>
+<div class="topbar">
+    <span class="logo">小智后台</span>
+    <div class="right">
+        <span>{{ user }}</span>
+        <a href="/admin/logout">退出</a>
+    </div>
+</div>
+
+<div class="sidebar">
+    <a href="/admin/dashboard" class="{% if active == 'dashboard' %}active{% endif %}">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1" y="1" width="6" height="6" rx="1"/><rect x="9" y="1" width="6" height="6" rx="1"/><rect x="1" y="9" width="6" height="6" rx="1"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>
+        看板</a>
+    <a href="/admin/products" class="{% if active == 'products' %}active{% endif %}">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 2h5v5H2zM2 9h5v5H2zM9 2h5v5H9zM9 9h5v5H9z"/><circle cx="11.5" cy="4.5" r="1" fill="currentColor"/></svg>
+        商品</a>
+    <a href="/admin/orders" class="{% if active == 'orders' %}active{% endif %}">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1 4h14M1 8h14M1 12h14"/><circle cx="4" cy="3" r="2" fill="currentColor"/><circle cx="11" cy="6" r="2" fill="currentColor"/><circle cx="5" cy="10" r="2" fill="currentColor"/></svg>
+        订单</a>
+    <a href="/admin/stock-alerts" class="{% if active == 'stock_alerts' %}active{% endif %}">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 1L15 14H1L8 1zM8 5v3M8 11.5v.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        预警</a>
+    <a href="/admin/documents" class="{% if active == 'documents' %}active{% endif %}">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 1h7l4 4v10H3V1z"/><path d="M10 1v4h4M5 7h6M5 10h6M5 13h3"/></svg>
+        文档</a>
+</div>
+
+<div class="main">
+    {% block content %}{% endblock %}
+</div>
+
+{% block scripts %}{% endblock %}
+</body>
+</html>

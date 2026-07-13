@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}订单管理 - 小智后台{% endblock %}
+{% block content %}
+<h1 class="page-title">订单管理</h1>
+
+<div class="panel">
+    <div class="panel-body">
+        <form class="form-row" method="get">
+            <label>从</label>
+            <input type="date" name="date_from" value="{{ date_from }}" style="width:140px;">
+            <label>至</label>
+            <input type="date" name="date_to" value="{{ date_to }}" style="width:140px;">
+            <select name="status">
+                <option value="">全部状态</option>
+                {% for s in statuses %}
+                <option value="{{ s }}" {% if status == s %}selected{% endif %}>{{ s }}</option>
+                {% endfor %}
+            </select>
+            <select name="shop_id">
+                <option value="">全部店铺</option>
+                {% for s in shops %}
+                <option value="{{ s.shop_id }}" {% if shop_id == s.shop_id %}selected{% endif %}>{{ s.shop_name }}</option>
+                {% endfor %}
+            </select>
+            <button type="submit" class="btn">筛选</button>
+            {% if date_from or date_to or status or shop_id %}
+            <a href="/admin/orders" class="btn">清除</a>
+            {% endif %}
+        </form>
+    </div>
+</div>
+
+<div class="panel">
+    <div class="panel-header">共 {{ total }} 条订单</div>
+    <div class="panel-body" style="padding: 0;">
+        <table>
+            <thead><tr>
+                <th>订单号</th><th>日期</th><th>店铺</th><th>商品</th>
+                <th>数量</th><th>单价</th><th>金额</th><th>状态</th><th>渠道</th>
+            </tr></thead>
+            <tbody>
+            {% for o in items %}
+            <tr>
+                <td style="font-family:monospace;font-size:12px;"><a href="/admin/orders/{{ o.order_id }}">{{ o.order_id }}</a></td>
+                <td>{{ o.order_date }}</td>
+                <td>{{ o.shop_name }}</td>
+                <td>{{ o.product_name }}</td>
+                <td>{{ o.quantity }}</td>
+                <td>¥{{ o.unit_price }}</td>
+                <td>¥{{ o.total_amount }}</td>
+                <td><span class="tag tag-{{ o.status }}">{{ o.status }}</span></td>
+                <td>{{ o.channel }}</td>
+            </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+
+{% if total > page_size %}
+<div class="pagination">
+    {% set total_pages = ((total + page_size - 1) // page_size) | int %}
+    {% for p in range(1, total_pages + 1) %}
+    <a href="?page={{ p }}&date_from={{ date_from }}&date_to={{ date_to }}&status={{ status }}&shop_id={{ shop_id }}" class="{% if p == page %}current{% endif %}">{{ p }}</a>
+    {% endfor %}
+</div>
+{% endif %}
+{% endblock %}

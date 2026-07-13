@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}商品管理 - 小智后台{% endblock %}
+{% block content %}
+<h1 class="page-title">商品管理</h1>
+
+<div class="panel">
+    <div class="panel-body">
+        <form class="form-row" method="get">
+            <input type="text" name="search" value="{{ search }}" placeholder="搜索商品名称..." style="width:200px">
+            <select name="shop_id">
+                <option value="">全部店铺</option>
+                {% for s in shops %}
+                <option value="{{ s.shop_id }}" {% if shop_id == s.shop_id %}selected{% endif %}>{{ s.shop_name }}</option>
+                {% endfor %}
+            </select>
+            <select name="category">
+                <option value="">全部品类</option>
+                {% for c in categories %}
+                <option value="{{ c }}" {% if category == c %}selected{% endif %}>{{ c }}</option>
+                {% endfor %}
+            </select>
+            <button type="submit" class="btn">筛选</button>
+            {% if search or shop_id or category %}
+            <a href="/admin/products" class="btn">清除</a>
+            {% endif %}
+        </form>
+    </div>
+</div>
+
+<div class="panel">
+    <div class="panel-header">共 {{ total }} 个商品</div>
+    <div class="panel-body" style="padding: 0;">
+        <table>
+            <thead><tr>
+                <th>商品名称</th><th>店铺</th><th>平台</th><th>品类</th>
+                <th>价格</th><th>库存</th><th>预警阈值</th><th>状态</th>
+            </tr></thead>
+            <tbody>
+            {% for p in items %}
+            <tr class="{% if p.is_low %}warn{% endif %}">
+                <td><a href="/admin/products/{{ p.product_id }}">{{ p.product_name }}</a></td>
+                <td>{{ p.shop_name }}</td>
+                <td>{{ p.platform }}</td>
+                <td>{{ p.category }}</td>
+                <td>¥{{ p.price }}</td>
+                <td><strong>{% if p.is_low %}{{ p.stock }}{% else %}{{ p.stock }}{% endif %}</strong></td>
+                <td>{{ p.alert_threshold or '-' }}</td>
+                <td><span class="tag tag-{% if p.status == 'on_sale' %}active{% else %}cancelled{% endif %}">{{ '在售' if p.status == 'on_sale' else '下架' }}</span></td>
+            </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+
+{% if total > page_size %}
+<div class="pagination">
+    {% set total_pages = ((total + page_size - 1) // page_size) | int %}
+    {% for p in range(1, total_pages + 1) %}
+    <a href="?page={{ p }}&search={{ search }}&shop_id={{ shop_id }}&category={{ category }}" class="{% if p == page %}current{% endif %}">{{ p }}</a>
+    {% endfor %}
+</div>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block title %}{{ product.product_name }} - 小智后台{% endblock %}
+{% block content %}
+<h1 class="page-title">{{ product.product_name }}</h1>
+
+{% if msg %}<p class="msg-success">{{ msg }}</p>{% endif %}
+
+<!-- 基本信息 + 在线编辑 -->
+<div class="panel">
+    <div class="panel-header">基本信息</div>
+    <div class="panel-body">
+        <form method="post" action="/admin/products/{{ product.product_id }}/edit">
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px 28px;">
+                <div>
+                    <label style="display:block;font-size:12px;color:#888;margin-bottom:3px;font-weight:500;">商品名称</label>
+                    <input type="text" name="product_name" value="{{ product.product_name }}" style="width:100%;">
+                </div>
+                <div>
+                    <label style="display:block;font-size:12px;color:#888;margin-bottom:3px;font-weight:500;">SKU</label>
+                    <input type="text" name="sku" value="{{ product.sku }}" style="width:100%;">
+                </div>
+                <div>
+                    <label style="display:block;font-size:12px;color:#888;margin-bottom:3px;font-weight:500;">品类</label>
+                    <input type="text" name="category" value="{{ product.category }}" style="width:100%;">
+                </div>
+                <div>
+                    <label style="display:block;font-size:12px;color:#888;margin-bottom:3px;font-weight:500;">状态</label>
+                    <select name="status" style="width:100%;">
+                        <option value="on_sale" {% if product.status == 'on_sale' %}selected{% endif %}>在售</option>
+                        <option value="off_sale" {% if product.status == 'off_sale' %}selected{% endif %}>下架</option>
+                    </select>
+                </div>
+                <div>
+                    <label style="display:block;font-size:12px;color:#888;margin-bottom:3px;font-weight:500;">价格 (¥)</label>
+                    <input type="number" name="price" value="{{ product.price }}" step="0.01" min="0.01" style="width:100%;">
+                </div>
+                <div>
+                    <label style="display:block;font-size:12px;color:#888;margin-bottom:3px;font-weight:500;">成本 (¥)</label>
+                    <input type="number" name="cost" value="{{ product.cost }}" step="0.01" min="0" style="width:100%;">
+                </div>
+                <div>
+                    <label style="display:block;font-size:12px;color:#888;margin-bottom:3px;font-weight:500;">库存</label>
+                    <input type="number" name="stock" value="{{ product.stock }}" min="0" style="width:100%;">
+                </div>
+            </div>
+            <div style="margin-top:16px;">
+                <button type="submit" class="btn btn-primary">保存修改</button>
+                <a href="/admin/products" class="btn">取消</a>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- 预警阈值（独立表单，避免误触） -->
+<div class="panel">
+    <div class="panel-header">预警设置</div>
+    <div class="panel-body">
+        <div style="display:flex;gap:12px;align-items:center;">
+            <span style="font-size:13px;color:#666;">当前库存：</span>
+            <strong style="color:{% if product.is_low %}#dc2626{% else %}#000{% endif %};">{{ product.stock }}</strong>
+            <span style="font-size:13px;color:#888;margin-left:8px;">预警阈值：</span>
+            <form method="post" action="/admin/products/{{ product.product_id }}/threshold" style="display:inline;">
+                <input type="number" name="threshold" value="{{ product.alert_threshold or '' }}" style="width:100px;" min="0" placeholder="不预警">
+                <button type="submit" class="btn btn-sm">保存阈值</button>
+            </form>
+            {% if not product.alert_threshold %}<span style="color:#9ca3af;font-size:12px;">留空则不预警</span>{% endif %}
+        </div>
+    </div>
+</div>
+
+<!-- 只读信息 -->
+<div class="panel">
+    <div class="panel-header">关联信息</div>
+    <div class="panel-body">
+        <table>
+            <tr><td style="width:100px;color:#9ca3af;font-size:13px;">商品 ID</td><td>{{ product.product_id }}</td></tr>
+            <tr><td style="color:#9ca3af;font-size:13px;">店铺</td><td>{{ product.shop_name }} · {{ product.platform }}</td></tr>
+        </table>
+    </div>
+</div>
+{% endblock %}

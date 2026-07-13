@@ -29,6 +29,7 @@ class Product(Base):
     price: Mapped[float] = mapped_column(Numeric(10, 2))
     cost: Mapped[float] = mapped_column(Numeric(10, 2))
     stock: Mapped[int] = mapped_column(Integer, default=0)
+    alert_threshold: Mapped[int | None] = mapped_column(Integer, nullable=True)  # NULL=不预警
     sku: Mapped[str] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(16), default="on_sale")  # on_sale/off_sale
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
@@ -103,4 +104,19 @@ class InventoryLog(Base):
     quantity: Mapped[int] = mapped_column(Integer)
     after_stock: Mapped[int] = mapped_column(Integer)
     remark: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class StockAlert(Base):
+    """低库存预警记录 —— 跟踪每次预警的生命周期。"""
+    __tablename__ = "stock_alerts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    product_id: Mapped[str] = mapped_column(String(32), ForeignKey("products.product_id"), index=True)
+    shop_id: Mapped[str] = mapped_column(String(32), ForeignKey("shops.shop_id"), index=True)
+    status: Mapped[str] = mapped_column(String(16), default="triggered")  # triggered/resolved
+    stock_at_trigger: Mapped[int] = mapped_column(Integer)
+    triggered_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    last_notified_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
